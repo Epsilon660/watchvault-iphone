@@ -918,17 +918,19 @@ function maybeTip(screen) {
 }
 
 /* ---------------- My taste ---------------- */
+function rankAttr(i) { return i.isSeries ? `data-series="${esc(i.series)}"` : `data-id="${esc(i.id)}"`; }
 function openTaste() {
   const w = pushLayer(`<div class="pagebar"><button class="back" data-back>${ICON.back}Back</button><h2>My taste</h2></div>
     <div class="wrap"><div class="chips" id="tk" style="padding-top:0"></div><div id="taste"></div></div>`, "page");
   w.querySelector("[data-back]").onclick = () => popLayer();
   let kind = "all";
   const bar = (label, v, max, right, sub) => `<div class="hb"><div class="hl"><span>${esc(label)}${sub ? ` <small>${esc(sub)}</small>` : ""}</span><b>${esc(right)}</b></div>
-    <div class="ht"><i style="width:${max ? Math.max(2, Math.min(100, v / max * 100)) : 0}%"></i></div></div>`;
+    <div class="ht"><i style="width:${max && v > 0 ? Math.max(2, Math.min(100, v / max * 100)) : 0}%"></i></div></div>`;
+  const titles = n => `${n} title${n === 1 ? "" : "s"}`;
   const draw = () => {
     w.querySelector("#tk").innerHTML = [{ id: "all", label: "Everything" }].concat(KINDS).map(k => `<button class="chip ${kind === k.id ? "on" : ""}" data-k="${k.id}">${k.label}</button>`).join("");
     w.querySelectorAll("#tk .chip").forEach(b => b.onclick = () => { kind = b.dataset.k; draw(); });
-    const t = computeInsights(Store.items, Store.settings.categories, kind);
+    const t = computeInsights(Store.items, Store.settings.categories, kind, Store.settings.seriesInfo);
     const box = w.querySelector("#taste");
     if (!t.total) { box.innerHTML = '<div class="empty"><b>Nothing here yet</b>Add and rate some titles, and this page fills in.</div>'; return; }
     const hl = [];
@@ -959,16 +961,16 @@ function openTaste() {
       ${t.cats.length ? `<div class="section"><h4>Your category scores</h4><div class="box">${t.cats.map(c => bar(c.name, c.avg, 10, fmtScore(c.avg), `${c.n} rated${c.corr != null && c.n >= 3 ? `, ${c.corr >= 0.6 ? "strong" : c.corr >= 0.3 ? "some" : "little"} pull on your overall` : ""}`)).join("")}</div></div>` : ""}
       ${t.scoredCount ? `<div class="section"><h4>How you score</h4><div class="box"><div class="dist">${t.dist.map((n, k) => `<div class="dc"><i style="height:${Math.round(n / maxD * 90)}px"></i><span>${k}</span><small>${n || ""}</small></div>`).join("")}</div>
         <p class="note">${t.scoredCount} scored titles. Each bar counts scores from that number up to just under the next.</p></div></div>` : ""}
-      ${kind === "all" && t.kinds.length > 1 ? `<div class="section"><h4>Movies, shows and anime</h4><div class="box">${t.kinds.map(k => bar(k.name, k.avg || 0, 10, k.avg == null ? "\u2013" : fmtScore(k.avg), `${k.n} titles`)).join("")}</div></div>` : ""}
+      ${kind === "all" && t.kinds.length > 1 ? `<div class="section"><h4>Movies, shows and anime</h4><div class="box">${t.kinds.map(k => bar(k.name, k.avg || 0, 10, k.avg == null ? "\u2013" : fmtScore(k.avg), titles(k.n))).join("")}</div></div>` : ""}
       <div class="section"><h4>What you watch most</h4><div class="box">${t.genresByCount.length ? t.genresByCount.map(g => bar(g.name, g.n, maxG, String(g.n), g.avg != null ? `avg ${fmtScore(g.avg)}` : "")).join("") : '<p class="note" style="margin:0">No genres yet.</p>'}</div></div>
-      ${t.decades.length > 1 ? `<div class="section"><h4>By decade</h4><div class="box">${t.decades.map(d => bar(d.name, d.avg || 0, 10, d.avg == null ? "\u2013" : fmtScore(d.avg), `${d.n} titles`)).join("")}</div></div>` : ""}
-      ${t.formats.length > 1 ? `<div class="section"><h4>Anime by format</h4><div class="box">${t.formats.map(f => bar(f.name, f.avg || 0, 10, f.avg == null ? "\u2013" : fmtScore(f.avg), `${f.n} titles`)).join("")}</div></div>` : ""}
-      ${t.top.length ? `<div class="section"><h4>Your top rated</h4><div class="box">${t.top.map((i, k) => `<button class="rank" data-id="${esc(i.id)}"><span>${k + 1}. ${esc(i.title)} <small>${esc(i.year || "")}</small></span><b>${fmtScore(i.review.overall)}</b></button>`).join("")}</div></div>` : ""}
-      ${t.bottom.length ? `<div class="section"><h4>Least favorite</h4><div class="box">${t.bottom.map(i => `<button class="rank" data-id="${esc(i.id)}"><span>${esc(i.title)} <small>${esc(i.year || "")}</small></span><b>${fmtScore(i.review.overall)}</b></button>`).join("")}</div></div>` : ""}
-      ${t.rewatched.length ? `<div class="section"><h4>Most rewatched</h4><div class="box">${t.rewatched.map(i => `<button class="rank" data-id="${esc(i.id)}"><span>${esc(i.title)}</span><b>${i.rewatches}\u00d7</b></button>`).join("")}</div></div>` : ""}
+      ${t.decades.length > 1 ? `<div class="section"><h4>By decade</h4><div class="box">${t.decades.map(d => bar(d.name, d.avg || 0, 10, d.avg == null ? "\u2013" : fmtScore(d.avg), titles(d.n))).join("")}</div></div>` : ""}
+      ${t.formats.length > 1 ? `<div class="section"><h4>Anime by format</h4><div class="box">${t.formats.map(f => bar(f.name, f.avg || 0, 10, f.avg == null ? "\u2013" : fmtScore(f.avg), titles(f.n))).join("")}</div></div>` : ""}
+      ${t.top.length ? `<div class="section"><h4>Your top rated</h4><div class="box">${t.top.map((i, k) => `<button class="rank" ${rankAttr(i)}><span>${k + 1}. ${esc(i.title)} <small>${esc(i.isSeries ? "series" : i.year || "")}</small></span><b>${fmtScore(i.review.overall)}</b></button>`).join("")}</div></div>` : ""}
+      ${t.bottom.length ? `<div class="section"><h4>Least favorite</h4><div class="box">${t.bottom.map(i => `<button class="rank" ${rankAttr(i)}><span>${esc(i.title)} <small>${esc(i.isSeries ? "series" : i.year || "")}</small></span><b>${fmtScore(i.review.overall)}</b></button>`).join("")}</div></div>` : ""}
+      ${t.rewatched.length ? `<div class="section"><h4>Most rewatched</h4><div class="box">${t.rewatched.map(i => `<button class="rank" ${rankAttr(i)}><span>${esc(i.title)}${i.isSeries ? " <small>series</small>" : ""}</span><b>${i.rewatches}\u00d7</b></button>`).join("")}</div></div>` : ""}
       <div class="section"><h4>Your lists</h4><div class="box">${bar("Completed", t.completed, t.total, String(t.completed))}${bar("Watching", t.watching, t.total, String(t.watching))}${bar("Plan to Watch", t.plan, t.total, String(t.plan))}${bar("Dropped", t.dropped, t.total, String(t.dropped))}</div></div>
-      <p class="note">Hours count runtimes TMDB and AniList give (movies you've completed, including rewatches, and episodes ticked). Genres come from TMDB and AniList.</p>`;
-    box.querySelectorAll(".rank").forEach(b => b.onclick = () => openDetail(b.dataset.id));
+      <p class="note">Hours count runtimes TMDB and AniList give (movies you've completed, including rewatches, episodes ticked, and whole-series rewatches). Series scores, rewatches and favorites count alongside titles. Genres come from TMDB and AniList.</p>`;
+    box.querySelectorAll(".rank").forEach(b => b.onclick = () => b.dataset.series ? openSeries(b.dataset.series) : openDetail(b.dataset.id));
   };
   UI.stack[UI.stack.length - 1].redraw = draw;
   draw();
