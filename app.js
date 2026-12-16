@@ -62,10 +62,10 @@ function render() {
       : `<div class="empty"><b>No ${what} yet</b>Tap + to search and add your first one.</div>`);
     return;
   }
-  // Titles in a series (with 2 or more titles in it) share one card, placed where its first title sorts.
+  // Titles in a series share one card (even a series of one), placed where its first title sorts.
   const cards = [], seen = new Map();
   for (const i of list) {
-    if (i.series && Store.items.filter(o => o.series === i.series).length > 1) {
+    if (i.series) {
       if (!seen.has(i.series)) { seen.set(i.series, []); cards.push({ series: i.series }); }
       seen.get(i.series).push(i);
     } else cards.push({ item: i });
@@ -96,16 +96,18 @@ function progressShort(i) {
 }
 function seriesCardHtml(name, shown) {
   const all = seriesMembers(Store.items, name);
+  const info = seriesInfo(name) || {};
+  const sc = info.review && info.review.overall != null ? info.review.overall : null;
   const cover = shown.slice().sort((a, b) => String(a.year || "9999").localeCompare(String(b.year || "9999")))[0];
   const watching = all.filter(i => i.status === "watching").length;
   const done = all.filter(i => i.status === "completed").length;
-  const sub = `${all.length} titles` + (watching ? ` \u00b7 ${watching} watching` : done === all.length ? " \u00b7 all done" : "");
+  const sub = `${all.length} title${all.length === 1 ? "" : "s"}` + (watching ? ` \u00b7 ${watching} watching` : done === all.length ? " \u00b7 all done" : "");
   return `<button class="card series" data-series="${esc(name)}">
     <div class="poster stack" data-poster="${cover.hasPoster ? esc(cover.id) : ""}">
-      <span class="badge count">${all.length}</span><span class="ph">${esc(name)}</span></div>
+      <span class="badge count">${all.length}</span>${sc != null ? `<span class="badge">${fmtScore(sc)}</span>` : ""}
+      ${info.favorite ? '<span class="fav" style="top:28px">\u2665</span>' : ""}<span class="ph">${esc(name)}</span></div>
     <div class="t">${esc(name)}</div><div class="s">${esc(sub)}</div></button>`;
 }
-
 let _io = null;
 function lazyPosters(root) {
   const els = root.querySelectorAll("[data-poster]:not([data-poster=''])");
@@ -316,29 +318,7 @@ function drawDetail(w, id, keepScroll) {
 
     ${i.kind !== "movie" ? progressHtml(i) : ""}
 
-    <div class="section"><h4>My review</h4><div class="box">
-      <div class="score"><b>${i.review.overall == null ? "–" : fmtScore(i.review.overall)}<small> / 10</small></b>
-        ${i.review.overall != null ? '<button class="link" id="clearOverall">Clear</button>' : ""}</div>
-      <input type="range" id="overall" min="0" max="10" step="0.5" value="${i.review.overall ?? 5}" class="${i.review.overall == null ? "unset" : ""}">
-      ${avg != null && avg !== i.review.overall ? `<button class="link" id="useAvg">Use my category average (${fmtScore(avg)})</button>` : ""}
-      <div style="margin-top:10px">${cats.map(c => {
-        const v = i.review.cats[c.id];
-        return `<div class="cat"><div class="lbl"><span>${esc(c.name)}</span><span>${v == null ? '<span style="color:var(--dim);font-weight:400">Tap to rate</span>' : fmtScore(v)}${v != null ? `<button class="clear" data-clear="${esc(c.id)}">clear</button>` : ""}</span></div>
-          <input type="range" min="0" max="10" step="0.5" data-cat="${esc(c.id)}" value="${v ?? 5}" class="${v == null ? "unset" : ""}"></div>`;
-      }).join("")}</div>
-      <label class="label">Why I liked it (or didn't)</label>
-      <textarea id="why" placeholder="What stood out: the story, a character, the ending...">${esc(i.review.why)}</textarea>
-      <label class="label">Notes</label>
-      <textarea id="notes" placeholder="Anything else: who recommended it, where to watch, favorite episode...">${esc(i.review.notes)}</textarea>
-    </div></div>
-
-    <div class="section"><h4>Details</h4><div class="box">
-      <div class="toggle"><span>Favorite</span><button class="switch ${i.favorite ? "on" : ""}" id="fav" aria-label="Favorite"></button></div>
-      <div class="row" style="margin-top:6px"><div><label class="label">Started</label><input type="date" id="started" value="${esc(i.startedAt)}"></div>
-        <div><label class="label">Finished</label><input type="date" id="finished" value="${esc(i.finishedAt)}"></div></div>
-      <div class="row" style="margin-top:12px"><span>Times rewatched</span>
-        <div class="row" style="flex:none;gap:8px"><button class="btn" id="rwMinus">−</button><b style="min-width:20px;text-align:center">${i.rewatches || 0}</b><button class="btn" id="rwPlus">+</button></div></div>
-    </div></div>
+    ${reviewBlockHtml(i, cats, avg != null ? [{ label: "my category average", v: avg }] : [])}
 
     ${i.overview ? `<div class="section"><h4>About</h4><div class="overview clip" id="ov">${esc(i.overview)}</div></div>` : ""}
     <p class="note" style="margin-top:22px">${i.source === "tmdb" ? "Info from TMDB" : i.source === "anilist" ? "Info from AniList" : "Added by hand"}. Added ${new Date(i.addedAt).toLocaleDateString()}.</p>`;
@@ -358,31 +338,64 @@ function drawDetail(w, id, keepScroll) {
   if (i.kind !== "movie") wireProgress(w, d, i, save);
   const sl = d.querySelector("#seriesLink");
   if (sl) sl.onclick = () => openSeries(i.series);
+  wireReviewBlock(d, i, save, () => Store.put(i), avg != null ? [avg] : []);
+  const ovEl = d.querySelector("#ov");
+  if (ovEl) ovEl.onclick = () => ovEl.classList.toggle("clip");
+}
+
+/* ---------------- Review and details block (a title, or a whole series) ---------------- */
+function reviewBlockHtml(o, cats, avgs, title) {
+  const r = o.review;
+  return `<div class="section"><h4>${esc(title || "My review")}</h4><div class="box">
+      <div class="score"><b>${r.overall == null ? "\u2013" : fmtScore(r.overall)}<small> / 10</small></b>
+        ${r.overall != null ? '<button class="link" id="clearOverall">Clear</button>' : ""}</div>
+      <input type="range" id="overall" min="0" max="10" step="0.5" value="${r.overall ?? 5}" class="${r.overall == null ? "unset" : ""}">
+      ${avgs.filter(a => a.v !== r.overall).map((a, k) => `<button class="link" data-avg="${k}" style="display:block;margin-top:4px">Use ${esc(a.label)} (${fmtScore(a.v)})</button>`).join("")}
+      <div style="margin-top:10px">${cats.map(c => {
+        const v = r.cats[c.id];
+        return `<div class="cat"><div class="lbl"><span>${esc(c.name)}</span><span>${v == null ? '<span style="color:var(--dim);font-weight:400">Tap to rate</span>' : fmtScore(v)}${v != null ? `<button class="clear" data-clear="${esc(c.id)}">clear</button>` : ""}</span></div>
+          <input type="range" min="0" max="10" step="0.5" data-cat="${esc(c.id)}" value="${v ?? 5}" class="${v == null ? "unset" : ""}"></div>`;
+      }).join("")}</div>
+      <label class="label">Why I liked it (or didn't)</label>
+      <textarea id="why" placeholder="What stood out: the story, a character, the ending...">${esc(r.why)}</textarea>
+      <label class="label">Notes</label>
+      <textarea id="notes" placeholder="Anything else: who recommended it, where to watch, favorite episode...">${esc(r.notes)}</textarea>
+    </div></div>
+
+    <div class="section"><h4>Details</h4><div class="box">
+      <div class="toggle"><span>Favorite</span><button class="switch ${o.favorite ? "on" : ""}" id="fav" aria-label="Favorite"></button></div>
+      <div class="row" style="margin-top:6px"><div><label class="label">Started</label><input type="date" id="started" value="${esc(o.startedAt)}"></div>
+        <div><label class="label">Finished</label><input type="date" id="finished" value="${esc(o.finishedAt)}"></div></div>
+      <div class="row" style="margin-top:12px"><span>Times rewatched</span>
+        <div class="row" style="flex:none;gap:8px"><button class="btn" id="rwMinus">\u2212</button><b style="min-width:20px;text-align:center" id="rwN">${o.rewatches || 0}</b><button class="btn" id="rwPlus">+</button></div></div>
+    </div></div>`;
+}
+/* save(redraw) stores and redraws; quiet() stores without redrawing (for typing). avgVals match the avgs shown. */
+function wireReviewBlock(d, o, save, quiet, avgVals) {
+  const r = o.review;
   const ov = d.querySelector("#overall");
   ov.oninput = () => { ov.classList.remove("unset"); d.querySelector(".score b").innerHTML = `${fmtScore(+ov.value)}<small> / 10</small>`; };
-  ov.onchange = async () => { i.review.overall = +ov.value; await save(); };
-  const ua = d.querySelector("#useAvg");
-  if (ua) ua.onclick = async () => { i.review.overall = avg; await save(); };
+  ov.onchange = async () => { r.overall = +ov.value; await save(); };
+  const shown = avgVals.filter(v => v !== r.overall);
+  d.querySelectorAll("[data-avg]").forEach(b => b.onclick = async () => { r.overall = shown[+b.dataset.avg]; await save(); });
   const co = d.querySelector("#clearOverall");
-  if (co) co.onclick = async () => { i.review.overall = null; await save(); };
-  d.querySelectorAll("[data-cat]").forEach(r => {
-    r.oninput = () => { r.classList.remove("unset"); r.parentElement.querySelector(".lbl span:last-child").textContent = fmtScore(+r.value); };
-    r.onchange = async () => { i.review.cats[r.dataset.cat] = +r.value; await save(); };
+  if (co) co.onclick = async () => { r.overall = null; await save(); };
+  d.querySelectorAll("[data-cat]").forEach(x => {
+    x.oninput = () => { x.classList.remove("unset"); x.parentElement.querySelector(".lbl span:last-child").textContent = fmtScore(+x.value); };
+    x.onchange = async () => { r.cats[x.dataset.cat] = +x.value; await save(); };
   });
-  d.querySelectorAll("[data-clear]").forEach(b => b.onclick = async () => { delete i.review.cats[b.dataset.clear]; await save(); });
+  d.querySelectorAll("[data-clear]").forEach(b => b.onclick = async () => { delete r.cats[b.dataset.clear]; await save(); });
   for (const f of ["why", "notes"]) {
     const t = d.querySelector("#" + f);
     let timer = null;
-    t.oninput = () => { clearTimeout(timer); timer = setTimeout(() => { i.review[f] = t.value; Store.put(i); }, 600); };
-    t.onblur = () => { clearTimeout(timer); if (i.review[f] !== t.value) { i.review[f] = t.value; Store.put(i); } };
+    t.oninput = () => { clearTimeout(timer); timer = setTimeout(() => { r[f] = t.value; quiet(); }, 600); };
+    t.onblur = () => { clearTimeout(timer); if (r[f] !== t.value) { r[f] = t.value; quiet(); } };
   }
-  d.querySelector("#fav").onclick = async () => { i.favorite = !i.favorite; await save(); };
-  d.querySelector("#started").onchange = async e => { i.startedAt = e.target.value; await save(false); };
-  d.querySelector("#finished").onchange = async e => { i.finishedAt = e.target.value; await save(false); };
-  d.querySelector("#rwPlus").onclick = async () => { i.rewatches = (i.rewatches || 0) + 1; await save(); };
-  d.querySelector("#rwMinus").onclick = async () => { i.rewatches = Math.max(0, (i.rewatches || 0) - 1); await save(); };
-  const ovEl = d.querySelector("#ov");
-  if (ovEl) ovEl.onclick = () => ovEl.classList.toggle("clip");
+  d.querySelector("#fav").onclick = async () => { o.favorite = !o.favorite; await save(); };
+  d.querySelector("#started").onchange = async e => { o.startedAt = e.target.value; await save(false); };
+  d.querySelector("#finished").onchange = async e => { o.finishedAt = e.target.value; await save(false); };
+  d.querySelector("#rwPlus").onclick = async () => { o.rewatches = (o.rewatches || 0) + 1; await save(); };
+  d.querySelector("#rwMinus").onclick = async () => { o.rewatches = Math.max(0, (o.rewatches || 0) - 1); await save(); };
 }
 
 /* ---------------- Episode list ---------------- */
@@ -496,6 +509,12 @@ function openSeries(name) {
     const eps = ms.filter(i => i.kind !== "movie").map(episodeCount).reduce((a, c) => ({ w: a.w + c.watched, t: a.t + c.total }), { w: 0, t: 0 });
     const scored = ms.filter(i => i.review.overall != null);
     const done = ms.filter(i => i.status === "completed").length;
+    const info = seriesInfo(cur, true);
+    const avgs = [];
+    if (scored.length) avgs.push({ label: "the average of its titles", v: Math.round(scored.reduce((x, i) => x + i.review.overall, 0) / scored.length * 2) / 2 });
+    const cavg = categoryAverage(info, Store.settings.categories);
+    if (cavg != null) avgs.push({ label: "my category average", v: cavg });
+    const starts = ms.map(i => i.startedAt).filter(Boolean).sort(), ends = ms.map(i => i.finishedAt).filter(Boolean).sort();
     w.querySelector("#series").innerHTML = `
       <h3 style="margin:0 0 4px;font-size:22px">${esc(cur)}</h3>
       <div class="meta">${ms.length} titles \u00b7 ${done} completed${eps.t ? ` \u00b7 ${eps.w} of ${eps.t} episodes` : ""}${scored.length ? ` \u00b7 average ${fmtScore(Math.round(scored.reduce((a, i) => a + i.review.overall, 0) / scored.length * 10) / 10)}` : ""}</div>
@@ -507,26 +526,32 @@ function openSeries(name) {
           <span class="info"><b>${esc(i.title)}</b><span class="meta">${esc(st)}</span><br><span class="meta">${esc(statusLabel(i.status) + prog)}</span></span>
           ${i.review.overall != null ? `<span class="sc">${fmtScore(i.review.overall)}</span>` : ""}</button>`;
       }).join("")}</div>
-      <button class="btn primary wide" id="addTo">Add titles from my list</button>
-      <p class="note">Titles in a series share one card in each tab. Open a title and use the \u2022\u2022\u2022 button to take it out.</p>`;
+      <button class="btn wide" id="addTo">Add titles from my list</button>
+      ${reviewBlockHtml(info, Store.settings.categories, avgs, "My review of the whole series")}
+      <p class="note">${starts.length ? `Your titles: first started ${esc(starts[0])}${ends.length ? `, last finished ${esc(ends[ends.length - 1])}` : ""}. ` : ""}Titles in a series share one card in each tab. Open a title and use the \u2022\u2022\u2022 button to take it out.</p>`;
+    const sd = w.querySelector("#series");
+    const saveInfo = async (redraw = true) => { await Store.saveSettings(); if (redraw) { const y = w.querySelector(".page").scrollTop; draw(); w.querySelector(".page").scrollTop = y; } };
+    wireReviewBlock(sd, info, saveInfo, () => Store.saveSettings(), avgs.map(x => x.v));
     lazyPosters(w.querySelector("#series"));
-    w.querySelectorAll(".member").forEach(b => b.onclick = () => openDetail(b.dataset.id));
+    w.querySelectorAll(".member").forEach(b => b.onclick = () => { openDetail(b.dataset.id); const top = UI.stack[UI.stack.length - 1]; const prev = top.onClose; top.onClose = () => { prev && prev(); if (Store.items.some(i => i.series === cur)) draw(); else popLayer(); }; });
     w.querySelector("#addTo").onclick = () => pickForSeries(cur, draw);
   };
   UI.stack[UI.stack.length - 1].redraw = draw;
   w.querySelector("[data-more]").onclick = async () => {
-    const a = await chooseSheet(cur, [{ id: "rename", label: "Rename series" }, { id: "ungroup", label: "Ungroup (keeps every title)" }], null);
+    const a = await chooseSheet(cur, [{ id: "rename", label: "Rename series" }, { id: "ungroup", label: "Ungroup (keeps every title, deletes the series review)" }], null);
     if (a === "rename") {
       const nn = await askText("Rename series", cur, "Save");
-      if (nn && nn !== cur) { for (const i of seriesMembers(Store.items, cur)) { i.series = nn; await Store.put(i); } cur = nn; draw(); }
+      if (nn && nn !== cur) { await renameSeries(cur, nn); cur = nn; draw(); }
     } else if (a === "ungroup") {
       if (await confirmSheet("Ungroup this series?", "Every title stays in your list; they just show as separate cards again.", "Ungroup", true)) {
         for (const i of seriesMembers(Store.items, cur)) { i.series = ""; await Store.put(i); }
+        delete (Store.settings.seriesInfo || {})[cur]; await Store.saveSettings();
         popLayer();
       }
     }
   };
   draw();
+  maybeTip("series");
 }
 function askText(title, value, yes) {
   return new Promise(res => {
@@ -654,7 +679,8 @@ async function renderMe() {
   const lastB = s.lastBackup ? new Date(s.lastBackup).toLocaleDateString() : "never";
   const main = $("#main");
   main.innerHTML = installBanner() + `
-    <div class="section" style="margin-top:0"><button class="btn primary wide" style="margin-top:0" id="guideBtn">How to use WatchVault</button>
+    <div class="section" style="margin-top:0"><button class="btn primary wide" style="margin-top:0" id="tasteBtn">My taste: what I like, from my reviews</button>
+      <button class="btn wide" id="guideBtn">How to use WatchVault</button>
       <button class="btn wide" id="tipsBtn">Show the screen tips again</button></div>
     <div class="section"><h4>Your numbers</h4></div>
     <div class="stats">
@@ -705,6 +731,7 @@ async function renderMe() {
     </div></div>`;
 
   $("#guideBtn").onclick = openGuide;
+  $("#tasteBtn").onclick = openTaste;
   $("#tipsBtn").onclick = async () => { s.tipsSeen = {}; s.tipsOff = false; await Store.saveSettings(); toast("Tips will show again on each screen."); maybeTip("settings"); };
   $("#saveKey").onclick = async () => {
     const k = $("#key").value.trim();
@@ -859,6 +886,16 @@ const TIPS = {
     "<b>Why I liked it</b> and <b>Notes</b> save as you type.",
     "<b>Details</b>: favorite, start and finish dates and rewatch count.",
     "The \u2022\u2022\u2022 button adds it to a series, moves it to another tab, refreshes its info, sets your own poster, or removes it." ] },
+  taste: { title: "My taste", items: [
+    "Everything here is worked out from your own scores, on this phone.",
+    "<b>What your reviews say</b>: the genres you rate highest and lowest, which category moves your overall score most, your favorite decade, and what you drop.",
+    "Bars show your average score per genre, category, decade and type, plus how you spread your scores and your top and bottom titles.",
+    "The chips at the top switch between everything, movies, shows and anime. Tap a title in a list to open it." ] },
+  series: { title: "A series", items: [
+    "Every title in the series, in release order, with its list, episodes and your score. Tap one to open it.",
+    "<b>My review of the whole series</b>: an overall score (or use the average of its titles), category scores, why you liked it and notes, separate from each title's own review.",
+    "<b>Details</b>: favorite, start and finish dates and how many times you've rewatched the whole thing.",
+    "<b>Add titles from my list</b> puts more in. The \u2022\u2022\u2022 button renames or ungroups it." ] },
   add: { title: "Adding a title", items: [
     "Type a name. Results show as you type (this part needs signal).",
     "Tap a result, then pick which list it goes in. Its poster downloads once and stays on your phone.",
@@ -868,7 +905,7 @@ function maybeTip(screen) {
   const s = Store.settings;
   if (s.tipsOff || (s.tipsSeen || {})[screen] || !s.welcomed || !TIPS[screen]) return;
   if (UI.stack.some(l => l.tip)) return;
-  if (screen !== "detail" && screen !== "add" && UI.stack.length) return;   // tab tips only on the bare tab
+  if (!["detail", "add", "series", "taste"].includes(screen) && UI.stack.length) return;   // tab tips only on the bare tab
   const t = TIPS[screen];
   const w = pushLayer(`<div class="tip"><h3>${esc(t.title)}: what you can do here</h3><ul>${t.items.map(x => `<li>${x}</li>`).join("")}</ul>
     <button class="btn primary wide" data-a="ok">Got it</button><button class="btn wide" data-a="off">Don't show tips again</button></div>`, "sheet", async () => {
@@ -878,6 +915,64 @@ function maybeTip(screen) {
   UI.stack[UI.stack.length - 1].tip = true;
   w.querySelector('[data-a="ok"]').onclick = () => popLayer();
   w.querySelector('[data-a="off"]').onclick = async () => { s.tipsOff = true; popLayer(); toast("Tips are off. Turn them back on under Me."); };
+}
+
+/* ---------------- My taste ---------------- */
+function openTaste() {
+  const w = pushLayer(`<div class="pagebar"><button class="back" data-back>${ICON.back}Back</button><h2>My taste</h2></div>
+    <div class="wrap"><div class="chips" id="tk" style="padding-top:0"></div><div id="taste"></div></div>`, "page");
+  w.querySelector("[data-back]").onclick = () => popLayer();
+  let kind = "all";
+  const bar = (label, v, max, right, sub) => `<div class="hb"><div class="hl"><span>${esc(label)}${sub ? ` <small>${esc(sub)}</small>` : ""}</span><b>${esc(right)}</b></div>
+    <div class="ht"><i style="width:${max ? Math.max(2, Math.min(100, v / max * 100)) : 0}%"></i></div></div>`;
+  const draw = () => {
+    w.querySelector("#tk").innerHTML = [{ id: "all", label: "Everything" }].concat(KINDS).map(k => `<button class="chip ${kind === k.id ? "on" : ""}" data-k="${k.id}">${k.label}</button>`).join("");
+    w.querySelectorAll("#tk .chip").forEach(b => b.onclick = () => { kind = b.dataset.k; draw(); });
+    const t = computeInsights(Store.items, Store.settings.categories, kind);
+    const box = w.querySelector("#taste");
+    if (!t.total) { box.innerHTML = '<div class="empty"><b>Nothing here yet</b>Add and rate some titles, and this page fills in.</div>'; return; }
+    const hl = [];
+    if (t.genresTop[0]) hl.push(`You rate <b>${esc(t.genresTop[0].name)}</b> highest: ${fmtScore(t.genresTop[0].avg)} on average over ${t.genresTop[0].rated} titles.`);
+    if (t.genresLow[0] && t.genresLow[0].name !== (t.genresTop[0] || {}).name) hl.push(`You're toughest on <b>${esc(t.genresLow[0].name)}</b> (${fmtScore(t.genresLow[0].avg)}).`);
+    if (t.catDriver && t.catDriver.corr > 0.3) hl.push(`Your overall score follows <b>${esc(t.catDriver.name.toLowerCase())}</b> most closely. When that's good, you like the whole thing.`);
+    const bestCat = t.cats.filter(c => c.n >= 2).sort((a, b) => b.avg - a.avg)[0];
+    if (bestCat) hl.push(`Across your reviews, <b>${esc(bestCat.name.toLowerCase())}</b> scores best (${fmtScore(bestCat.avg)}).`);
+    const ratedKinds = t.kinds.filter(k => k.rated >= 2).sort((a, b) => b.avg - a.avg);
+    if (kind === "all" && ratedKinds.length > 1) hl.push(`<b>${esc(ratedKinds[0].name)}</b> get your best scores (${fmtScore(ratedKinds[0].avg)}), ${esc(ratedKinds[ratedKinds.length - 1].name.toLowerCase())} the lowest (${fmtScore(ratedKinds[ratedKinds.length - 1].avg)}).`);
+    const dec = t.decades.filter(d => d.rated >= 2).sort((a, b) => b.avg - a.avg)[0];
+    if (dec) hl.push(`Your favorite era: <b>the ${esc(dec.name)}</b> (${fmtScore(dec.avg)}).`);
+    if (t.droppedGenres[0] && t.dropped >= 2) hl.push(`What you drop most: <b>${esc(t.droppedGenres[0].name)}</b>.`);
+    const maxG = Math.max(...t.genresByCount.map(g => g.n), 1);
+    const maxD = Math.max(...t.dist, 1);
+    box.innerHTML = `
+      <div class="stats" style="margin-top:6px">
+        <div class="stat"><b>${t.total}</b><span>Titles</span></div>
+        <div class="stat"><b>${t.avg == null ? "\u2013" : fmtScore(t.avg)}</b><span>Average score</span></div>
+        <div class="stat"><b>${t.hours}</b><span>Hours watched (about)</span></div>
+        <div class="stat"><b>${t.completed}</b><span>Completed</span></div>
+        <div class="stat"><b>${t.episodes}</b><span>Episodes</span></div>
+        <div class="stat"><b>${t.favorites}</b><span>Favorites</span></div>
+      </div>
+      ${hl.length ? `<div class="section"><h4>What your reviews say</h4><div class="box"><ul class="tastelist">${hl.map(x => `<li>${x}</li>`).join("")}</ul></div></div>`
+        : `<p class="note" style="margin-top:16px">Score a few more titles (overall and categories) and this page starts telling you what you like.</p>`}
+      ${t.genresTop.length ? `<div class="section"><h4>Genres you rate highest</h4><div class="box">${t.genresTop.map(g => bar(g.name, g.avg, 10, fmtScore(g.avg), `${g.rated} rated`)).join("")}</div></div>` : ""}
+      ${t.cats.length ? `<div class="section"><h4>Your category scores</h4><div class="box">${t.cats.map(c => bar(c.name, c.avg, 10, fmtScore(c.avg), `${c.n} rated${c.corr != null && c.n >= 3 ? `, ${c.corr >= 0.6 ? "strong" : c.corr >= 0.3 ? "some" : "little"} pull on your overall` : ""}`)).join("")}</div></div>` : ""}
+      ${t.scoredCount ? `<div class="section"><h4>How you score</h4><div class="box"><div class="dist">${t.dist.map((n, k) => `<div class="dc"><i style="height:${Math.round(n / maxD * 90)}px"></i><span>${k}</span><small>${n || ""}</small></div>`).join("")}</div>
+        <p class="note">${t.scoredCount} scored titles. Each bar counts scores from that number up to just under the next.</p></div></div>` : ""}
+      ${kind === "all" && t.kinds.length > 1 ? `<div class="section"><h4>Movies, shows and anime</h4><div class="box">${t.kinds.map(k => bar(k.name, k.avg || 0, 10, k.avg == null ? "\u2013" : fmtScore(k.avg), `${k.n} titles`)).join("")}</div></div>` : ""}
+      <div class="section"><h4>What you watch most</h4><div class="box">${t.genresByCount.length ? t.genresByCount.map(g => bar(g.name, g.n, maxG, String(g.n), g.avg != null ? `avg ${fmtScore(g.avg)}` : "")).join("") : '<p class="note" style="margin:0">No genres yet.</p>'}</div></div>
+      ${t.decades.length > 1 ? `<div class="section"><h4>By decade</h4><div class="box">${t.decades.map(d => bar(d.name, d.avg || 0, 10, d.avg == null ? "\u2013" : fmtScore(d.avg), `${d.n} titles`)).join("")}</div></div>` : ""}
+      ${t.formats.length > 1 ? `<div class="section"><h4>Anime by format</h4><div class="box">${t.formats.map(f => bar(f.name, f.avg || 0, 10, f.avg == null ? "\u2013" : fmtScore(f.avg), `${f.n} titles`)).join("")}</div></div>` : ""}
+      ${t.top.length ? `<div class="section"><h4>Your top rated</h4><div class="box">${t.top.map((i, k) => `<button class="rank" data-id="${esc(i.id)}"><span>${k + 1}. ${esc(i.title)} <small>${esc(i.year || "")}</small></span><b>${fmtScore(i.review.overall)}</b></button>`).join("")}</div></div>` : ""}
+      ${t.bottom.length ? `<div class="section"><h4>Least favorite</h4><div class="box">${t.bottom.map(i => `<button class="rank" data-id="${esc(i.id)}"><span>${esc(i.title)} <small>${esc(i.year || "")}</small></span><b>${fmtScore(i.review.overall)}</b></button>`).join("")}</div></div>` : ""}
+      ${t.rewatched.length ? `<div class="section"><h4>Most rewatched</h4><div class="box">${t.rewatched.map(i => `<button class="rank" data-id="${esc(i.id)}"><span>${esc(i.title)}</span><b>${i.rewatches}\u00d7</b></button>`).join("")}</div></div>` : ""}
+      <div class="section"><h4>Your lists</h4><div class="box">${bar("Completed", t.completed, t.total, String(t.completed))}${bar("Watching", t.watching, t.total, String(t.watching))}${bar("Plan to Watch", t.plan, t.total, String(t.plan))}${bar("Dropped", t.dropped, t.total, String(t.dropped))}</div></div>
+      <p class="note">Hours count runtimes TMDB and AniList give (movies you've completed, including rewatches, and episodes ticked). Genres come from TMDB and AniList.</p>`;
+    box.querySelectorAll(".rank").forEach(b => b.onclick = () => openDetail(b.dataset.id));
+  };
+  UI.stack[UI.stack.length - 1].redraw = draw;
+  draw();
+  maybeTip("taste");
 }
 
 /* ---------------- How-to guide ---------------- */
@@ -905,7 +1000,8 @@ function openGuide() {
     </ul>
     <h4>Series</h4>
     <ul>
-      <li>Group titles that belong together, like every season of an anime, or a show and its movies. A series shows as one card with a gold number in each tab it has titles in.</li>
+      <li>Group titles that belong together, like every season of an anime, or a show and its movies. A series shows as one card with a gold number in each tab it has titles in, even when it has just one title so far. Tapping it opens the series page.</li>
+      <li>The series page has <b>its own review</b> of the whole series (overall score, categories, why you liked it, notes) plus favorite, dates and times rewatched, separate from each title's review. <b>Use the average of its titles</b> fills the score from your title scores.</li>
       <li>When you add an anime related to one you have (AniList) or a movie from the same collection (TMDB), WatchVault offers to group them.</li>
       <li>To group by hand, open a title, tap \u2022\u2022\u2022 then <b>Add to a series</b>. On a series page, <b>Add titles from my list</b> adds several at once, and \u2022\u2022\u2022 renames or ungroups it.</li>
     </ul>
@@ -927,6 +1023,8 @@ function openGuide() {
       <li><b>Restore from a backup</b> on any phone, iPhone or Android. It replaces what's there, so back up first if needed.</li>
       <li>Deleting the app deletes its list. Back up now and then.</li>
     </ul>
+    <h4>My taste</h4>
+    <ul><li>Under Me, <b>My taste</b> pulls all your reviews together: the genres you rate highest and lowest, which review category moves your overall score most, your favorite decade, how you spread your scores, your top and bottom titles, hours watched and more. Switch between everything, movies, shows and anime at the top. The more titles you score, the better it gets.</li></ul>
     <h4>Privacy</h4>
     <ul><li>No account and no ads. Your list never leaves your phone. Searches go to TMDB or AniList and posters come from them; nothing else is sent anywhere.</li></ul>
   </div>`, "page");

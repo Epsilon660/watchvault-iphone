@@ -1,7 +1,7 @@
 /* WatchVault core: storage, lookups (TMDB, AniList), posters, backups. No UI here. */
 "use strict";
 
-const APP_VERSION = "1.1.1";
+const APP_VERSION = "1.2";
 const DB_NAME = "watchvault";
 const DB_VERSION = 1;
 const IS_ANDROID = typeof window !== "undefined" && !!window.AndroidBridge;
@@ -123,6 +123,7 @@ function defaultSettings() {
     welcomed: false,
     tipsSeen: {},      // first-visit tips already shown, by screen
     tipsOff: false,    // "Don't show tips again"
+    seriesInfo: {},    // series name -> its own review, favorite, dates, rewatches
     lastBackup: 0,
   };
 }
@@ -315,6 +316,17 @@ function seriesNames(items) {
 function seriesMembers(items, name) {
   return items.filter(i => i.series === name).sort((a, b) => String(a.year || "9999").localeCompare(String(b.year || "9999")) || a.addedAt - b.addedAt);
 }
+/* A series' own review and details (kept in settings, so backups carry it). */
+function seriesInfo(name, create) {
+  const all = Store.settings.seriesInfo || (Store.settings.seriesInfo = {});
+  if (!all[name] && create) all[name] = { review: { overall: null, cats: {}, why: "", notes: "" }, favorite: false, startedAt: "", finishedAt: "", rewatches: 0 };
+  return all[name] || null;
+}
+async function renameSeries(from, to) {
+  for (const i of seriesMembers(Store.items, from)) { i.series = to; await Store.put(i); }
+  const all = Store.settings.seriesInfo || {};
+  if (all[from]) { if (!all[to]) all[to] = all[from]; delete all[from]; await Store.saveSettings(); }
+}
 /* A short series name from a title: "Overlord II" -> "Overlord", "Attack on Titan Season 3" -> "Attack on Titan". */
 function baseTitle(t) {
   return String(t || "").replace(/\s*[:(\-].*$/, "").replace(/\s+(season|part|cour)\s*\d+.*$/i, "")
@@ -434,6 +446,62 @@ async function fetchMissingPosters(onDone) {
   return n;
 }
 
+/* ---------------- My taste: everything worked out from your reviews ---------------- */
+function avgOf(vals) { return vals.length ? Math.round(vals.reduce((a, b) => a + b, 0) / vals.length * 10) / 10 : null; }
+function correlation(xs, ys) {
+  const n = xs.length; if (n < 3) return null;
+  const mx = xs.reduce((a, b) => a + b, 0) / n, my = ys.reduce((a, b) => a + b, 0) / n;
+  let sxy = 0, sxx = 0, syy = 0;
+  for (let k = 0; k < n; k++) { sxy += (xs[k] - mx) * (ys[k] - my); sxx += (xs[k] - mx) ** 2; syy += (ys[k] - my) ** 2; }
+  return sxx && syy ? sxy / Math.sqrt(sxx * syy) : null;
+}
+function computeInsights(items, categories, kind) {
+  const list = items.filter(i => !kind || kind === "all" || i.kind === kind);
+  const scored = list.filter(i => i.review && i.review.overall != null);
+  const by = (key, pick) => {
+    const m = new Map();
+    for (const i of list) for (const k of [].concat(key(i)).filter(Boolean)) {
+      if (!m.has(k)) m.set(k, { name: k, n: 0, scores: [] });
+      const e = m.get(k); e.n++; if (i.review && i.review.overall != null) e.scores.push(i.review.overall);
+    }
+    return Array.from(m.values()).map(e => ({ name: e.name, n: e.n, rated: e.scores.length, avg: avgOf(e.scores) }));
+  };
+  const genres = by(i => i.genres || []);
+  const decades = by(i => /^\d{4}$/.test(String(i.year)) ? String(i.year).slice(0, 3) + "0s" : null).sort((a, b) => a.name.localeCompare(b.name));
+  const kinds = by(i => ({ movie: "Movies", show: "Shows", anime: "Anime" })[i.kind]);
+  const formats = by(i => i.kind === "anime" ? i.format : null);
+  const cats = categories.map(c => {
+    const pairs = list.filter(i => i.review && typeof i.review.cats[c.id] === "number");
+    const withOverall = pairs.filter(i => i.review.overall != null);
+    return { id: c.id, name: c.name, n: pairs.length, avg: avgOf(pairs.map(i => i.review.cats[c.id])),
+      corr: correlation(withOverall.map(i => i.review.cats[c.id]), withOverall.map(i => i.review.overall)) };
+  });
+  const dist = Array.from({ length: 11 }, () => 0);
+  for (const i of scored) dist[Math.min(10, Math.floor(i.review.overall))]++;
+  let minutes = 0;
+  for (const i of list) {
+    if (i.kind === "movie") { if (i.status === "completed") minutes += (i.runtime || 0) * (1 + (i.rewatches || 0)); }
+    else minutes += episodeCount(i).watched * (i.runtime || 0);
+  }
+  const count = s => list.filter(i => i.status === s).length;
+  const ranked = scored.slice().sort((a, b) => b.review.overall - a.review.overall || a.title.localeCompare(b.title));
+  const rg = genres.filter(g => g.rated >= 2).sort((a, b) => b.avg - a.avg || b.rated - a.rated);
+  const dropped = by(i => i.status === "dropped" ? i.genres || [] : null).sort((a, b) => b.n - a.n);
+  return {
+    total: list.length, scoredCount: scored.length, avg: avgOf(scored.map(i => i.review.overall)),
+    completed: count("completed"), watching: count("watching"), plan: count("plan"), dropped: count("dropped"),
+    favorites: list.filter(i => i.favorite).length, hours: Math.round(minutes / 60),
+    episodes: list.filter(i => i.kind !== "movie").reduce((a, i) => a + episodeCount(i).watched, 0),
+    dist, kinds, formats: formats.sort((a, b) => b.n - a.n), decades,
+    genresByCount: genres.slice().sort((a, b) => b.n - a.n || a.name.localeCompare(b.name)).slice(0, 10),
+    genresTop: rg.slice(0, 6), genresLow: rg.length > 3 ? rg.slice(-3).reverse() : [],
+    droppedGenres: dropped.slice(0, 5),
+    cats: cats.filter(c => c.n), catDriver: cats.filter(c => c.corr != null && c.n >= 3).sort((a, b) => b.corr - a.corr)[0] || null,
+    top: ranked.slice(0, 5), bottom: ranked.length > 5 ? ranked.slice(-3).reverse() : [],
+    rewatched: list.filter(i => i.rewatches > 0).sort((a, b) => b.rewatches - a.rewatches).slice(0, 5),
+  };
+}
+
 /* ---------------- Backup and restore (one .json file, works across iPhone and Android) ---------------- */
 function blobToDataURL(b) {
   return new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(r.result); r.onerror = () => rej(r.error); r.readAsDataURL(b); });
@@ -488,4 +556,4 @@ async function restoreBackup(d) {
   return { items: items.length, posters: Object.keys(posterBlobs).length };
 }
 
-if (typeof module !== "undefined") module.exports = { episodeCount, nextEpisode, nextUp, lastWatched, toggleEpisode, markSeason, markAllWatched, seasonList, migrateItem, seriesSuggestion, finishProgress, newItem, categoryAverage, sortItems, parseBackup };
+if (typeof module !== "undefined") module.exports = { computeInsights, episodeCount, nextEpisode, nextUp, lastWatched, toggleEpisode, markSeason, markAllWatched, seasonList, migrateItem, seriesSuggestion, finishProgress, newItem, categoryAverage, sortItems, parseBackup };
