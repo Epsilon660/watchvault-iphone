@@ -120,8 +120,8 @@ input[type=range]::-moz-range-thumb { width: 22px; height: 22px; border-radius: 
 .res .th { width: 52px; height: 78px; border-radius: 6px; background: var(--panel2) center / cover; flex: none; }
 .res .info { flex: 1; min-width: 0; }
 .res .info b { display: block; }
-.res .info .meta { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.res .have { font-size: 12px; color: var(--good); font-weight: 600; }
+.res .info .meta { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.res .have { display: block; font-size: 12px; color: var(--good); font-weight: 600; }
 .note { font-size: 14px; color: var(--dim); }
 .note.warn { color: var(--warn); }
 .spin { width: 22px; height: 22px; border: 3px solid var(--line); border-top-color: var(--accent); border-radius: 50%; animation: sp .8s linear infinite; margin: 20px auto; }
@@ -226,3 +226,14 @@ a { color: var(--accent); }
 .lsec + .lsec { margin-top: 22px; }
 .lsec > h4 { margin: 0 0 10px; font-size: 13px; text-transform: uppercase; letter-spacing: .6px; color: var(--dim); }
 .lsec > h4 small { color: var(--accent); margin-left: 4px; font-size: 12px; }
+.seltools { display: flex; justify-content: flex-end; margin: 2px 0 4px; }
+.rsec > h4 { margin: 18px 0 4px; font-size: 13px; text-transform: uppercase; letter-spacing: .6px; color: var(--dim); }
+.rsec > h4 small, .rgh small { color: var(--accent); margin-left: 4px; }
+.rgroup { border-left: 3px solid var(--accent); padding-left: 10px; margin: 8px 0; }
+.rgh { display: flex; justify-content: space-between; align-items: center; font-size: 13px; font-weight: 600; color: var(--text); padding-top: 6px; }
+.res .ck { display: none; width: 24px; height: 24px; border-radius: 50%; border: 2px solid var(--dim); flex: none; align-items: center; justify-content: center; font-size: 14px; color: transparent; }
+.results.selecting .res .ck { display: flex; }
+.res.on .ck { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
+.selbar { position: sticky; bottom: 0; display: flex; gap: 10px; padding: 10px 0 calc(10px + env(safe-area-inset-bottom)); background: var(--bg); z-index: 5; }
+.selbar[hidden] { display: none; }
+.selbar .btn { flex: 1; margin: 0; }

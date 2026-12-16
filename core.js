@@ -1,7 +1,7 @@
 /* WatchVault core: storage, lookups (TMDB, AniList), posters, backups. No UI here. */
 "use strict";
 
-const APP_VERSION = "1.3.2";
+const APP_VERSION = "1.4";
 const DB_NAME = "watchvault";
 const DB_VERSION = 1;
 const IS_ANDROID = typeof window !== "undefined" && !!window.AndroidBridge;
@@ -543,6 +543,35 @@ async function smartSearch(kind, q, raw, libNames) {
   extra.forEach((list, k) => add(list, -k * 0.001));
   return done() || { results: first, fuzzy: false };
 }
+/* Lay out search results: anime split into Series / Movies / Specials and OVAs, and within each part
+   the seasons of one show kept together in release order (AniList relations, or the same base title).
+   Returns [{ title, groups: [{ name, list: [index into res] }] }]. */
+const SERIES_FORMATS = ["TV series", "TV short", "ONA"];
+function groupResults(res, kind) {
+  const parent = res.map((_, n) => n);
+  const find = n => parent[n] === n ? n : (parent[n] = find(parent[n]));
+  const join = (a, b) => { a = find(a); b = find(b); if (a !== b) parent[Math.max(a, b)] = Math.min(a, b); };
+  const byId = new Map(res.map((r, n) => [r.sourceId, n]));
+  res.forEach((r, n) => (r.related || []).forEach(id => { if (byId.has(id)) join(n, byId.get(id)); }));
+  const base = new Map();
+  res.forEach((r, n) => { const b = normText(baseTitle(r.title)); if (b.length >= 3) { if (base.has(b)) join(n, base.get(b)); else base.set(b, n); } });
+  const parts = kind === "anime"
+    ? [{ title: "Series", test: r => (SERIES_FORMATS.includes(r.format) || !r.format) && !/\b(PV|CM|trailer|recap)\b/i.test(r.title) }, { title: "Movies", test: r => r.format === "Movie" },
+       { title: "Specials, OVAs and more", test: () => true }]
+    : [{ title: "", test: () => true }];
+  const used = new Set();
+  return parts.map(p => {
+    const idx = res.map((r, n) => n).filter(n => !used.has(n) && p.test(res[n]));
+    idx.forEach(n => used.add(n));
+    const groups = new Map();
+    for (const n of idx) { const k = find(n); if (!groups.has(k)) groups.set(k, []); groups.get(k).push(n); }
+    const list = Array.from(groups.values()).map(g => {
+      g.sort((a, b) => String(res[a].year || "9999").localeCompare(String(res[b].year || "9999")) || a - b);
+      return { name: baseTitle(res[g[0]].title), list: g, first: Math.min(...g) };
+    }).sort((a, b) => a.first - b.first);
+    return { title: p.title, groups: list };
+  }).filter(p => p.groups.length);
+}
 /* The same forgiveness for filtering your own list. */
 function localMatch(q, names) {
   const qn = normText(q);
@@ -742,4 +771,4 @@ async function restoreBackup(d) {
   return { items: items.length, posters: Object.keys(posterBlobs).length };
 }
 
-if (typeof module !== "undefined") module.exports = { computeInsights, episodeCount, nextEpisode, nextUp, lastWatched, toggleEpisode, markSeason, markAllWatched, seasonList, migrateItem, seriesSuggestion, finishProgress, newItem, categoryAverage, sortItems, parseBackup, smartSearch, matchScore, searchVariants, localMatch, normText, baseTitle, commonSeriesName, correctQuery };
+if (typeof module !== "undefined") module.exports = { computeInsights, episodeCount, nextEpisode, nextUp, lastWatched, toggleEpisode, markSeason, markAllWatched, seasonList, migrateItem, seriesSuggestion, finishProgress, newItem, categoryAverage, sortItems, parseBackup, smartSearch, matchScore, searchVariants, localMatch, normText, baseTitle, commonSeriesName, correctQuery, groupResults };

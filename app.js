@@ -195,6 +195,7 @@ function openAdd(target) {
       <p class="note warn" id="nokey" hidden>Searching movies and shows needs your free TMDB key. Add it under Me, TMDB key. You can still add a title by hand below.</p>
       <div class="results" id="results"></div>
       <button class="btn wide" id="manual">Add by hand instead</button>
+      <div class="selbar" id="selbar" hidden><button class="btn" id="selCancel">Cancel</button><button class="btn primary" id="selAdd">Add</button></div>
     </div>`, "page", () => { if (target && target.after) target.after(); });
   w.querySelector("[data-back]").onclick = () => popLayer();
   const input = w.querySelector("#q");
@@ -208,26 +209,65 @@ function openAdd(target) {
       w.querySelectorAll("#ak .chip").forEach(b => b.onclick = () => { setKind(b.dataset.k); run(); });
     }
   };
-  let timer = null, seq = 0;
-  const run = async () => {
+  let timer = null, seq = 0, last = null, selecting = false;
+  const sel = new Map();     // picked results, by id, kept across searches
+  const updBar = () => {
+    const bar = w.querySelector("#selbar");
+    bar.hidden = !selecting;
+    const b = w.querySelector("#selAdd");
+    b.disabled = !sel.size; b.textContent = sel.size ? `Add ${sel.size}` : "Pick titles";
+  };
+  w.querySelector("#selCancel").onclick = () => { selecting = false; sel.clear(); drawAgain(); };
+  w.querySelector("#selAdd").onclick = async () => {
+    const done = await addMany(Array.from(sel.values()), target);
+    if (!done) return;
+    selecting = false; sel.clear();
+    if (target) drawAgain();
+    else { popLayer(); UI.status = "all"; render(); if (done.series) openSeries(done.series); }
+  };
+  const drawAgain = () => { if (last) run(true); else updBar(); };
+  const run = async (again) => {
     const q = input.value.trim();
     const box = w.querySelector("#results");
     if (q.length < 2) { box.innerHTML = ""; return; }
     const my = ++seq;
-    box.innerHTML = '<div class="spin"></div>';
+    const cached = again && last && last.q === q && last.kind === kind;
+    if (!cached) box.innerHTML = '<div class="spin"></div>';
     try {
       const raw = kind === "anime" ? anilistSearch : (x => tmdbSearch(kind, x));
-      const { results: res, fuzzy } = await smartSearch(kind, q, raw, Store.items.map(i => i.title).concat(seriesNames(Store.items)));
+      const { results: res, fuzzy } = cached ? last : await smartSearch(kind, q, raw, Store.items.map(i => i.title).concat(seriesNames(Store.items)));
       if (my !== seq) return;
       if (!res.length) { box.innerHTML = '<p class="note">No matches. Try another spelling, or add it by hand.</p>'; return; }
-      box.innerHTML = (fuzzy ? `<p class="note" id="fuzzy">No exact match for "${esc(q)}". Closest titles:</p>` : "") + res.map((r, n) => {
+      last = { q, kind, results: res, fuzzy };
+      const row = (r, n) => {
         const have = Store.get(idFor(r));
-        const meta = [r.year, r.format, r.altTitle].filter(Boolean).join(" · ");
-        const haveTxt = !have ? "" : target && have.series === target.series ? "In this series" : `In your ${kindOf(have.kind).label} · ${statusLabel(have.status)}${have.series ? " · " + have.series : ""}`;
-        return `<button class="res" data-n="${n}"><span class="th" style="${r.thumb ? `background-image:url('${esc(r.thumb)}')` : ""}"></span>
+        const meta = [r.year, r.format, r.altTitle].filter(Boolean).join(" \u00b7 ");
+        const haveTxt = !have ? "" : target && have.series === target.series ? "In this series" : `In your ${kindOf(have.kind).label} \u00b7 ${statusLabel(have.status)}${have.series ? " \u00b7 " + have.series : ""}`;
+        return `<button class="res ${sel.has(idFor(r)) ? "on" : ""}" data-n="${n}"><span class="ck">\u2713</span><span class="th" style="${r.thumb ? `background-image:url('${esc(r.thumb)}')` : ""}"></span>
           <span class="info"><b>${esc(r.title)}</b><span class="meta">${esc(meta)}</span>${have ? `<span class="have">${esc(haveTxt)}</span>` : ""}</span></button>`;
-      }).join("");
-      box.querySelectorAll(".res").forEach(b => b.onclick = () => pickResult(res[+b.dataset.n], target, run));
+      };
+      const parts = groupResults(res, kind);
+      box.innerHTML = (fuzzy ? `<p class="note" id="fuzzy">No exact match for "${esc(q)}". Closest titles:</p>` : "") +
+        `<div class="seltools"><button class="link" id="selMode">${selecting ? "Done selecting" : "Select several"}</button></div>` +
+        parts.map(p => `<div class="rsec">${p.title && parts.length > 1 ? `<h4>${esc(p.title)} <small>${p.groups.reduce((a, g) => a + g.list.length, 0)}</small></h4>` : ""}${
+          p.groups.map(g => g.list.length > 1
+            ? `<div class="rgroup"><div class="rgh"><span>${esc(g.name)} <small>${g.list.length}</small></span><button class="link" data-all="${g.list.join(",")}">Select all</button></div>${g.list.map(n => row(res[n], n)).join("")}</div>`
+            : row(res[g.list[0]], g.list[0])).join("")}</div>`).join("");
+      box.querySelectorAll(".res").forEach(b => b.onclick = () => {
+        const r = res[+b.dataset.n];
+        if (!selecting) { pickResult(r, target, () => run(true)); return; }
+        const id = idFor(r);
+        sel.has(id) ? sel.delete(id) : sel.set(id, r);
+        b.classList.toggle("on", sel.has(id)); updBar();
+      });
+      box.querySelectorAll("[data-all]").forEach(b => b.onclick = () => {
+        selecting = true;
+        b.dataset.all.split(",").forEach(n => sel.set(idFor(res[+n]), res[+n]));
+        drawAgain();
+      });
+      box.querySelector("#selMode").onclick = () => { selecting = !selecting; if (!selecting) sel.clear(); drawAgain(); };
+      box.classList.toggle("selecting", selecting);
+      updBar();
     } catch (e) {
       if (my !== seq) return;
       const m = e.message === "OFFLINE" ? "No connection. Searching needs signal; your list works offline." :
@@ -245,6 +285,54 @@ function openAdd(target) {
 }
 function idFor(r) { return r.source === "tmdb" ? `tmdb-${r.kind === "movie" ? "movie" : "tv"}-${r.sourceId}` : `anilist-${r.sourceId}`; }
 
+function itemFromResult(r, status, series) {
+  const item = newItem({
+    id: idFor(r), kind: r.kind, source: r.source, sourceId: r.sourceId,
+    title: r.title, altTitle: r.altTitle, year: r.year, overview: r.overview, format: r.format || "",
+    genres: r.genres || [], totalEpisodes: r.totalEpisodes || 0, runtime: r.runtime || 0, related: r.related || [],
+    posterUrl: r.posterUrl, status, series: series || "",
+  });
+  if (status === "watching" || status === "completed") item.startedAt = today();
+  if (status === "completed") { item.finishedAt = today(); finishProgress(item); }
+  return item;
+}
+/* Details (genres, seasons) and the poster arrive in the background. */
+async function fetchExtras(item, r) {
+  if (r.source === "tmdb") {
+    try {
+      Object.assign(item, await tmdbDetails(r.kind, r.sourceId));
+      if (item.status === "completed") finishProgress(item);
+      await Store.put(item);
+      refreshDetail(item.id);
+    } catch (e) { }
+  }
+  if (await Posters.save(item.id, item.posterUrl)) { item.hasPoster = true; await Store.put(item); render(); refreshDetail(item.id); }
+}
+/* Several results at once: one list for all, then (for two or more, or when adding from a series page)
+   they go into one series. Titles already in your list just join the series. Returns false if cancelled. */
+async function addMany(rs, target) {
+  if (!rs.length) return false;
+  const fresh = rs.filter(r => !Store.get(idFor(r)));
+  const old = rs.map(r => Store.get(idFor(r))).filter(Boolean);
+  let status = null;
+  if (fresh.length) {
+    status = await chooseSheet(`Add ${fresh.length} title${fresh.length === 1 ? "" : "s"} as`, STATUSES, null);
+    if (!status) return false;
+  }
+  let series = target ? target.series : "";
+  if (!target && rs.length >= 2) {
+    const sorted = rs.slice().sort((a, b) => String(a.year || "9999").localeCompare(String(b.year || "9999")));
+    const guess = (old.find(i => i.series) || {}).series || (sorted.length === 2 ? commonSeriesName(sorted[0], sorted[1]) : baseTitle(sorted[0].title));
+    series = await askText(`Make these ${rs.length} a series? Cancel keeps them separate.`, guess, "Make a series") || "";
+  }
+  const added = [];
+  for (const r of fresh) { const it = itemFromResult(r, status, series); await Store.put(it); added.push([it, r]); }
+  for (const i of old) if (series && i.series !== series) { i.series = series; await Store.put(i); }
+  render();
+  toast(series ? `Added ${rs.length} to ${series}` : `Added ${added.length} titles`);
+  (async () => { for (const [it, r] of added) await fetchExtras(it, r); })();
+  return { series };
+}
 async function pickResult(r, target, rerun) {
   const existing = Store.get(idFor(r));
   if (existing && target) {
@@ -258,14 +346,7 @@ async function pickResult(r, target, rerun) {
   if (existing) { popLayer(); openDetail(existing.id); return; }
   const status = await chooseSheet(`Add "${r.title}" as`, STATUSES, null);
   if (!status) return;
-  const item = newItem({
-    id: idFor(r), kind: r.kind, source: r.source, sourceId: r.sourceId,
-    title: r.title, altTitle: r.altTitle, year: r.year, overview: r.overview, format: r.format || "",
-    genres: r.genres || [], totalEpisodes: r.totalEpisodes || 0, runtime: r.runtime || 0, related: r.related || [],
-    posterUrl: r.posterUrl, status, series: target ? target.series : "",
-  });
-  if (status === "watching" || status === "completed") item.startedAt = today();
-  if (status === "completed") { item.finishedAt = today(); finishProgress(item); }
+  const item = itemFromResult(r, status, target ? target.series : "");
   await Store.put(item);
   if (target) {
     // Stay on the search so several seasons can go in one after another.
@@ -277,16 +358,7 @@ async function pickResult(r, target, rerun) {
     render();
     openDetail(item.id);
   }
-  // Details (genres, seasons) and the poster arrive in the background.
-  if (r.source === "tmdb") {
-    try {
-      Object.assign(item, await tmdbDetails(r.kind, r.sourceId));
-      if (status === "completed") finishProgress(item);
-      await Store.put(item);
-      refreshDetail(item.id);
-    } catch (e) { }
-  }
-  if (await Posters.save(item.id, item.posterUrl)) { item.hasPoster = true; await Store.put(item); render(); refreshDetail(item.id); }
+  await fetchExtras(item, r);
   if (!target) await suggestSeries(item);
 }
 function today() { const d = new Date(); return new Date(d - d.getTimezoneOffset() * 60000).toISOString().slice(0, 10); }
@@ -1013,6 +1085,12 @@ function showWelcome() {
 
 /* ---------------- What's new (shown once after an update) ---------------- */
 const CHANGES = [
+  { v: "1.4", items: [
+    "<b>Anime search is sorted for you:</b> each show's seasons sit together in release order, and results come in sections: Series, Movies, and Specials, OVAs and more.",
+    "<b>Add several at once:</b> tap <b>Select several</b>, or <b>Select all</b> on a show, pick what you want, then <b>Add</b>. Everything you pick goes in one list (Watching, Completed and so on).",
+    "Titles added together are offered as <b>one series</b> with a name filled in (edit it, or cancel to keep them separate). On a series page they go straight into that series.",
+    "<b>Skipped a few updates?</b> This note now lists every update since the version you last opened, newest first.",
+    "Grouping by hand still works: hold and drag a poster, or use the \u2022\u2022\u2022 menu, to move a movie into a series." ] },
   { v: "1.3.2", items: [
     "<b>All</b> is now split into sections: Watching, Completed, Plan to Watch and Dropped, each with its own row of posters. A series sits in one section for the whole series (Watching while any part is under way or some is still planned).",
     "The chips at the top still show one list at a time." ] },
@@ -1031,11 +1109,14 @@ const CHANGES = [
   { v: "1.2", items: ["Series pages with their own review, favorite, dates and rewatches.", "My taste: what you like, worked out from your reviews."] },
 ];
 function verNum(v) { return String(v || "0").split(".").map(n => parseInt(n, 10) || 0).reduce((a, n, k) => a + n * Math.pow(1000, 2 - k), 0); }
+/* Every version newer than the last one opened, newest first, so skipped updates aren't missed. since = null shows the latest only. */
 function showWhatsNew(since) {
-  const list = CHANGES.filter(c => since == null ? c.v === CHANGES[0].v : verNum(c.v) > verNum(since)).slice(0, 3);
+  const list = since == null ? CHANGES.slice(0, 1) : CHANGES.filter(c => verNum(c.v) > verNum(since));
   const show = list.length ? list : CHANGES.slice(0, 1);
-  const w = pushLayer(`<div class="tip whatsnew"><h3>What's new in WatchVault ${esc(show[0].v)}</h3>
-    ${show.map((c, k) => `${k ? `<h4>${esc(c.v)}</h4>` : ""}<ul>${c.items.map(x => `<li>${x}</li>`).join("")}</ul>`).join("")}
+  const title = show.length > 1 ? `What you missed since ${since}` : `What's new in WatchVault ${show[0].v}`;
+  const w = pushLayer(`<div class="tip whatsnew"><h3>${esc(title)}</h3>
+    ${show.length > 1 ? `<p class="note" style="margin-top:0">${show.length} updates, newest first.</p>` : ""}
+    ${show.map(c => `${show.length > 1 ? `<h4>Version ${esc(c.v)}</h4>` : ""}<ul>${c.items.map(x => `<li>${x}</li>`).join("")}</ul>`).join("")}
     <button class="btn primary wide" data-a="ok">Got it</button></div>`, "sheet", async () => {
     Store.settings.seenVersion = APP_VERSION; await Store.saveSettings();
   });
@@ -1098,6 +1179,7 @@ const TIPS = {
   add: { title: "Adding a title", items: [
     "Type a name. Results show as you type (this part needs signal). Typos and short names like LoGH or AoT still work; if nothing matches exactly you get the closest titles.",
     "Tap a result, then pick which list it goes in. Its poster downloads once and stays on your phone.",
+    "Anime results keep each show's seasons together and put movies and specials in their own sections. <b>Select several</b> (or <b>Select all</b> on a show) adds many at once and offers to make them one series.",
     "Can't find it, or no signal? <b>Add by hand</b> takes a title, year and your own poster photo." ] },
 };
 function maybeTip(screen) {
@@ -1191,6 +1273,7 @@ function openGuide() {
     <ul>
       <li>Go to the Movies, Shows or Anime tab and tap <b>+</b>. Search, tap a result, and choose a list: Watching, Completed, Plan to Watch or Dropped.</li>
       <li>The poster downloads once and is kept on your phone (about 20 KB each), so your list works with no signal.</li>
+      <li>Anime results group each show's seasons together and split Series, Movies and Specials. Tap <b>Select several</b>, or <b>Select all</b> on a show, then <b>Add</b>: they all go in one list and you're offered to make them a series.</li>
       <li>Search forgives small typos and common short names (LoGH, AoT, JJK, TCW, LOTR). With no exact match it shows the closest titles.</li>
       <li>Not in the search? Tap <b>Add by hand</b> and use your own poster photo if you like.</li>
     </ul>
