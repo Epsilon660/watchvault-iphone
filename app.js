@@ -22,11 +22,8 @@ function toast(msg, ms = 2200) {
   t.textContent = msg; t.classList.add("show");
   clearTimeout(toast._t); toast._t = setTimeout(() => t.classList.remove("show"), ms);
 }
-function setTheme() {
-  let dark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
-  if (IS_ANDROID) { try { dark = window.AndroidBridge.isDarkMode(); } catch (e) { } }
-  document.documentElement.dataset.theme = dark ? "dark" : "light";
-}
+/* Always dark, whatever the phone is set to (rule for every app). */
+function setTheme() { document.documentElement.dataset.theme = "dark"; }
 function fmtScore(v) { return v == null ? "" : (Number.isInteger(v) ? String(v) : v.toFixed(1)); }
 function starsFor(v) {
   if (v == null) return '<span style="color:var(--dim)">Not rated</span>';
@@ -939,7 +936,6 @@ function openGuide() {
 /* ---------------- Start ---------------- */
 async function start() {
   setTheme();
-  if (window.matchMedia) window.matchMedia("(prefers-color-scheme: dark)").addEventListener?.("change", setTheme);
   await Store.load();
   document.querySelectorAll("#tabs button").forEach(b => b.onclick = () => {
     if (UI.tab === b.dataset.tab) { window.scrollTo({ top: 0, behavior: "smooth" }); return; }

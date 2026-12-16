@@ -1,7 +1,7 @@
 /* WatchVault core: storage, lookups (TMDB, AniList), posters, backups. No UI here. */
 "use strict";
 
-const APP_VERSION = "1.1";
+const APP_VERSION = "1.1.1";
 const DB_NAME = "watchvault";
 const DB_VERSION = 1;
 const IS_ANDROID = typeof window !== "undefined" && !!window.AndroidBridge;
