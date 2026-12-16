@@ -1,7 +1,7 @@
 /* WatchVault core: storage, lookups (TMDB, AniList), posters, backups. No UI here. */
 "use strict";
 
-const APP_VERSION = "1.3";
+const APP_VERSION = "1.3.1";
 const DB_NAME = "watchvault";
 const DB_VERSION = 1;
 const IS_ANDROID = typeof window !== "undefined" && !!window.AndroidBridge;
@@ -472,9 +472,6 @@ function resultNames(r) { return [r.title, r.altTitle].concat(r.synonyms || []).
 function searchVariants(kind, q) {
   const qn = normText(q);
   const out = [];
-  const al = Object.assign({}, SEARCH_ALIASES[kind] || {});
-  const key = qn.replace(/ /g, "");
-  if (al[key]) out.push(al[key]);
   const words = qn.split(" ").filter(Boolean);
   const sig = words.filter(w => !STOPWORDS.has(w) && w.length >= 3);
   if (words.length >= 2 && words.length <= 5) for (let i = 0; i < words.length; i++) {
@@ -483,32 +480,68 @@ function searchVariants(kind, q) {
     if (rest.length) out.push(rest.join(" "));
   }
   sig.slice().sort((a, b) => b.length - a.length).slice(0, 3).forEach(w => { if (w.length >= 4 && w !== qn) out.push(w); });
-  sig.filter(w => w.length >= 6).slice(0, 2).forEach(w => out.push(w.slice(0, 4)));
   const seen = new Set([qn]);
   return out.filter(v => { const n = normText(v); if (!n || seen.has(n)) return false; seen.add(n); return true; }).slice(0, 6);
 }
-/* Search that forgives typos and short names. raw(q) is anilistSearch or tmdbSearch for the tab.
+/* Fix misspelled words using words from your own list first, then words from popular titles (vocab.js).
+   "Legend of galatic" -> "legend of galactic". Returns null when nothing changes. */
+let _vocab = null;
+function correctQuery(q, libNames) {
+  if (!_vocab) _vocab = (typeof TITLE_WORDS === "string" ? TITLE_WORDS : "").split(" ").filter(Boolean);
+  const lib = Array.from(new Set(normText((libNames || []).join(" ")).split(" ").filter(w => w.length >= 4)));
+  const known = new Set(lib.concat(_vocab));
+  let changed = false;
+  const out = normText(q).split(" ").map(w => {
+    if (w.length < 4 || known.has(w) || /\d/.test(w)) return w;
+    const max = w.length >= 8 ? 2 : 1;
+    let best = null, bd = 99;
+    for (const list of [lib, _vocab]) {
+      for (const v of list) {
+        if (Math.abs(v.length - w.length) > max) continue;
+        const d = lev(w, v);
+        if (d < bd) { bd = d; best = v; if (d === 1 && list === lib) break; }
+      }
+      if (best && bd <= max && list === lib) break;   // a word from your own list wins
+    }
+    if (best && bd <= max) { changed = true; return best; }
+    return w;
+  });
+  return changed ? out.join(" ") : null;
+}
+/* Search that forgives typos and short names. raw(q) is anilistSearch or tmdbSearch for the tab;
+   libNames (optional) are titles and series names already in your list, used to fix typos.
    Returns { results, fuzzy } where fuzzy is true when results came from the forgiving pass. */
-async function smartSearch(kind, q, raw) {
-  const first = await raw(q).catch(e => { if (e.message === "OFFLINE" || e.message === "NOKEY" || e.message === "BADKEY") throw e; return []; });
+async function smartSearch(kind, q, raw, libNames) {
+  const safe = x => raw(x).catch(e => { if (e.message === "OFFLINE" || e.message === "NOKEY" || e.message === "BADKEY") throw e; return []; });
+  const alias = (SEARCH_ALIASES[kind] || {})[normText(q).replace(/ /g, "")];
+  const first = await safe(q);
   const scoreOf = r => matchScore(q, resultNames(r));
-  const goodFirst = first.length && Math.max(...first.slice(0, 5).map(scoreOf)) >= 0.8;
-  const variants = searchVariants(kind, q);
-  const aliasHit = (SEARCH_ALIASES[kind] || {})[normText(q).replace(/ /g, "")];
-  if (goodFirst && !aliasHit) return { results: first, fuzzy: false };
-  const extra = await Promise.all(variants.map(v => raw(v).catch(() => [])));
+  if (!alias && first.length && Math.max(...first.slice(0, 5).map(scoreOf)) >= 0.8) return { results: first, fuzzy: false };
   const byId = new Map();
-  const add = (r, bonus) => {
-    const id = r.source + ":" + r.sourceId;
-    const s = Math.max(scoreOf(r), aliasHit ? matchScore(aliasHit, resultNames(r)) : 0) + bonus;
+  // With a known short name, rank by the full name (so "aot" puts Attack on Titan above a title that merely lists "Aot").
+  const rank = r => alias ? matchScore(alias, resultNames(r)) + 0.05 * scoreOf(r) : scoreOf(r);
+  const add = (list, bonus) => list.forEach((r, n) => {
+    const id = r.source + ":" + r.sourceId, sc = rank(r) + bonus - n * 0.002;
     const had = byId.get(id);
-    if (!had || had.s < s) byId.set(id, { r, s });
+    if (!had || had.s < sc) byId.set(id, { r, s: sc });
+  });
+  const done = () => {
+    const ranked = Array.from(byId.values()).filter(x => x.s >= 0.6).sort((a, b) => b.s - a.s).map(x => x.r);
+    return ranked.length ? { results: ranked.slice(0, 20), fuzzy: true } : null;
   };
-  first.forEach((r, n) => add(r, 0.05 - n * 0.002));
-  extra.forEach((list, k) => list.forEach((r, n) => add(r, -n * 0.002 - k * 0.001)));
-  const ranked = Array.from(byId.values()).filter(x => x.s >= 0.6).sort((a, b) => b.s - a.s).map(x => x.r);
-  if (!ranked.length) return { results: first, fuzzy: false };
-  return { results: ranked.slice(0, 20), fuzzy: true };
+  add(first, 0.01);
+  // 1. The full name of a short name, or the query with typos fixed. One extra search, usually enough.
+  const fixed = alias || correctQuery(q, libNames);
+  if (fixed) {
+    const res = await safe(fixed);
+    add(res, 0.02);
+    if (res.some(r => matchScore(fixed, resultNames(r)) >= 0.8)) return done();
+  }
+  // 2. Still nothing good: a few broader searches (the query minus a word, single words).
+  const variants = searchVariants(kind, q).filter(v => !fixed || normText(v) !== normText(fixed)).slice(0, 4);
+  const extra = await Promise.all(variants.map(safe));
+  extra.forEach((list, k) => add(list, -k * 0.001));
+  return done() || { results: first, fuzzy: false };
 }
 /* The same forgiveness for filtering your own list. */
 function localMatch(q, names) {
@@ -709,4 +742,4 @@ async function restoreBackup(d) {
   return { items: items.length, posters: Object.keys(posterBlobs).length };
 }
 
-if (typeof module !== "undefined") module.exports = { computeInsights, episodeCount, nextEpisode, nextUp, lastWatched, toggleEpisode, markSeason, markAllWatched, seasonList, migrateItem, seriesSuggestion, finishProgress, newItem, categoryAverage, sortItems, parseBackup, smartSearch, matchScore, searchVariants, localMatch, normText, baseTitle, commonSeriesName };
+if (typeof module !== "undefined") module.exports = { computeInsights, episodeCount, nextEpisode, nextUp, lastWatched, toggleEpisode, markSeason, markAllWatched, seasonList, migrateItem, seriesSuggestion, finishProgress, newItem, categoryAverage, sortItems, parseBackup, smartSearch, matchScore, searchVariants, localMatch, normText, baseTitle, commonSeriesName, correctQuery };

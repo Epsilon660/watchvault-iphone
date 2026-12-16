@@ -199,7 +199,7 @@ function openAdd(target) {
     box.innerHTML = '<div class="spin"></div>';
     try {
       const raw = kind === "anime" ? anilistSearch : (x => tmdbSearch(kind, x));
-      const { results: res, fuzzy } = await smartSearch(kind, q, raw);
+      const { results: res, fuzzy } = await smartSearch(kind, q, raw, Store.items.map(i => i.title).concat(seriesNames(Store.items)));
       if (my !== seq) return;
       if (!res.length) { box.innerHTML = '<p class="note">No matches. Try another spelling, or add it by hand.</p>'; return; }
       box.innerHTML = (fuzzy ? `<p class="note" id="fuzzy">No exact match for "${esc(q)}". Closest titles:</p>` : "") + res.map((r, n) => {
@@ -995,6 +995,9 @@ function showWelcome() {
 
 /* ---------------- What's new (shown once after an update) ---------------- */
 const CHANGES = [
+  { v: "1.3.1", items: [
+    "<b>Typo search, tested against the real AniList:</b> misspelled words are fixed using titles in your own list first, then words from popular titles, so \"Legend of galatic\", \"Eminence in shadw\" and \"solo levling\" find the right show.",
+    "Short names (AoT, JJK, LoGH) now put the real show first." ] },
   { v: "1.3", items: [
     "<b>Search forgives typos and short names.</b> \"Legend of galatic\", \"Galactic heros\", LoGH, AoT, JJK, TCW and the like now find the right title. When there's no exact match you see the closest titles.",
     "<b>Add new titles straight into a series.</b> On a series page, <b>Search and add new titles</b> searches AniList or TMDB (switch between movies, shows and anime at the top) and drops each pick right into the series. Add several in a row.",
