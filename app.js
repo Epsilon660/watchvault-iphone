@@ -1085,6 +1085,8 @@ function showWelcome() {
 
 /* ---------------- What's new (shown once after an update) ---------------- */
 const CHANGES = [
+  { v: "1.4.2", items: [
+    "<b>Backup reminder:</b> if your list hasn't been backed up in 2 weeks, WatchVault asks once (then not again for a week) with a one-tap <b>Back up now</b>. A backup is the only way to move your list to a new phone" + (IS_ANDROID ? "." : ", or to get it back if the Home Screen icon is deleted (deleting the icon erases its list).") ] },
   { v: "1.4.1", items: ["Fixed: when adding several titles, the Cancel and Add bar no longer covers the list choice (Watching, Completed, Plan to Watch, Dropped)."] },
   { v: "1.4", items: [
     "<b>Anime search is sorted for you:</b> each show's seasons sit together in release order, and results come in sections: Series, Movies, and Specials, OVAs and more.",
@@ -1123,6 +1125,28 @@ function showWhatsNew(since) {
   });
   UI.stack[UI.stack.length - 1].tip = true;
   w.querySelector('[data-a="ok"]').onclick = () => popLayer();
+}
+
+/* ---------------- Backup reminder ---------------- */
+/* Once in a while (no backup in 14 days, not asked in the last 7), a gentle note with one-tap Back up now. */
+const DAY = 86400000;
+function backupDue(s, items, now) {
+  if (items.length < 3) return false;
+  const since = s.lastBackup || Math.min(...items.map(i => i.addedAt || now));
+  return now - since >= 14 * DAY && now - (s.backupNudgeAt || 0) >= 7 * DAY;
+}
+function maybeBackupNudge() {
+  const s = Store.settings;
+  if (UI.stack.length || !backupDue(s, Store.items, Date.now())) return;
+  const days = s.lastBackup ? Math.floor((Date.now() - s.lastBackup) / DAY) : null;
+  const w = pushLayer(`<div class="tip backupnudge"><h3>Time for a backup?</h3>
+    <p class="note" style="margin-top:0">${days == null ? "You haven't backed up your list yet." : `Your last backup was ${days} days ago.`} A backup is one file with your ${Store.items.length} titles, reviews and posters. It's the only way to get them back on a new phone${IS_ANDROID ? "" : ", or if the WatchVault icon is deleted from your Home Screen (deleting it erases its list)"}.</p>
+    <button class="btn primary wide" data-a="now">Back up now</button><button class="btn wide" data-a="later">Remind me later</button></div>`, "sheet", async () => {
+    s.backupNudgeAt = Date.now(); await Store.saveSettings();
+  });
+  UI.stack[UI.stack.length - 1].tip = true;
+  w.querySelector('[data-a="later"]').onclick = () => popLayer();
+  w.querySelector('[data-a="now"]').onclick = () => { popLayer(); UI.tab = "settings"; render(); doBackup(); };
 }
 
 /* ---------------- iPhone install banner (red) ---------------- */
@@ -1308,7 +1332,7 @@ function openGuide() {
     <ul>
       <li>Under Me, <b>Back up now</b> makes one .json file with your list, reviews and posters. ${IS_ANDROID ? "It's saved in Documents/WatchVault." : "Save it to Files or iCloud Drive."}</li>
       <li><b>Restore from a backup</b> on any phone, iPhone or Android. It replaces what's there, so back up first if needed.</li>
-      <li>Deleting the app deletes its list. Back up now and then.</li>
+      <li>Deleting the app deletes its list${IS_ANDROID ? "" : " (on iPhone, deleting the Home Screen icon does too)"}. Back up now and then; WatchVault reminds you if it's been 2 weeks.</li>
     </ul>
     <h4>My taste</h4>
     <ul><li>Under Me, <b>My taste</b> pulls all your reviews together: the genres you rate highest and lowest, which review category moves your overall score most, your favorite decade, how you spread your scores, your top and bottom titles, hours watched and more. Switch between everything, movies, shows and anime at the top. The more titles you score, the better it gets.</li></ul>
@@ -1338,6 +1362,7 @@ async function start() {
   render();
   if (!Store.settings.welcomed) showWelcome();
   else if (Store.settings.seenVersion !== APP_VERSION) showWhatsNew(Store.settings.seenVersion || "1.2.1");
+  else maybeBackupNudge();
   if (Store.recovered) toast("Your list was restored from the phone's safety copy.", 3500);
   // Posters that failed to download earlier (no signal) are fetched quietly.
   setTimeout(() => fetchMissingPosters(() => { if (!UI.stack.length) render(); }), 1500);
