@@ -55,7 +55,7 @@ function render() {
     `<button class="chip ${UI.status === s.id ? "on" : ""}" data-status="${s.id}">${s.label}<small>${counts[s.id]}</small></button>`).join("");
   const q = UI.filter.trim().toLowerCase();
   let list = mine.filter(i => (UI.status === "all" || i.status === UI.status) &&
-    (!q || (i.title + " " + i.altTitle + " " + (i.genres || []).join(" ")).toLowerCase().includes(q)));
+    (!q || (i.title + " " + i.altTitle + " " + (i.series || "") + " " + (i.genres || []).join(" ")).toLowerCase().includes(q)));
   list = sortItems(list, Store.settings.sort);
   const main = $("#main");
   if (!list.length) {
@@ -65,7 +65,15 @@ function render() {
       : `<div class="empty"><b>No ${what} yet</b>Tap + to search and add your first one.</div>`);
     return;
   }
-  main.innerHTML = installBanner() + `<div class="grid">${list.map(cardHtml).join("")}</div>`;
+  // Titles in a series (with 2 or more titles in it) share one card, placed where its first title sorts.
+  const cards = [], seen = new Map();
+  for (const i of list) {
+    if (i.series && Store.items.filter(o => o.series === i.series).length > 1) {
+      if (!seen.has(i.series)) { seen.set(i.series, []); cards.push({ series: i.series }); }
+      seen.get(i.series).push(i);
+    } else cards.push({ item: i });
+  }
+  main.innerHTML = installBanner() + `<div class="grid">${cards.map(c => c.item ? cardHtml(c.item) : seriesCardHtml(c.series, seen.get(c.series))).join("")}</div>`;
   lazyPosters(main);
 }
 function cardHtml(i) {
@@ -83,9 +91,22 @@ function cardHtml(i) {
     <div class="t">${esc(i.title)}</div><div class="s">${esc(sub)}</div></button>`;
 }
 function progressShort(i) {
-  if (i.kind === "show" && showSeasons(i).length) return `S${i.progress.season} E${i.progress.episode}`;
+  const last = lastWatched(i);
+  if (!last) return "Not started";
+  if (i.kind === "show" && showSeasons(i).length) return `S${last.n} E${last.e}`;
   const ep = episodeCount(i);
   return ep.total ? `Ep ${ep.watched} / ${ep.total}` : `Ep ${ep.watched}`;
+}
+function seriesCardHtml(name, shown) {
+  const all = seriesMembers(Store.items, name);
+  const cover = shown.slice().sort((a, b) => String(a.year || "9999").localeCompare(String(b.year || "9999")))[0];
+  const watching = all.filter(i => i.status === "watching").length;
+  const done = all.filter(i => i.status === "completed").length;
+  const sub = `${all.length} titles` + (watching ? ` \u00b7 ${watching} watching` : done === all.length ? " \u00b7 all done" : "");
+  return `<button class="card series" data-series="${esc(name)}">
+    <div class="poster stack" data-poster="${cover.hasPoster ? esc(cover.id) : ""}">
+      <span class="badge count">${all.length}</span><span class="ph">${esc(name)}</span></div>
+    <div class="t">${esc(name)}</div><div class="s">${esc(sub)}</div></button>`;
 }
 
 let _io = null;
@@ -201,7 +222,7 @@ async function pickResult(r) {
   const item = newItem({
     id: idFor(r), kind: r.kind, source: r.source, sourceId: r.sourceId,
     title: r.title, altTitle: r.altTitle, year: r.year, overview: r.overview, format: r.format || "",
-    genres: r.genres || [], totalEpisodes: r.totalEpisodes || 0, runtime: r.runtime || 0,
+    genres: r.genres || [], totalEpisodes: r.totalEpisodes || 0, runtime: r.runtime || 0, related: r.related || [],
     posterUrl: r.posterUrl, status,
   });
   if (status === "watching" || status === "completed") item.startedAt = today();
@@ -221,6 +242,7 @@ async function pickResult(r) {
     } catch (e) { }
   }
   if (await Posters.save(item.id, item.posterUrl)) { item.hasPoster = true; await Store.put(item); render(); refreshDetail(item.id); }
+  await suggestSeries(item);
 }
 function today() { const d = new Date(); return new Date(d - d.getTimezoneOffset() * 60000).toISOString().slice(0, 10); }
 
@@ -286,6 +308,7 @@ function drawDetail(w, id, keepScroll) {
         <h3>${esc(i.title)}</h3>
         ${i.altTitle ? `<div class="meta">${esc(i.altTitle)}</div>` : ""}
         <div class="meta">${esc(meta)}</div>
+        ${i.series ? `<button class="serieslink" id="seriesLink">Series: ${esc(i.series)} (${seriesMembers(Store.items, i.series).length})</button>` : ""}
         <div class="stars" style="margin-top:8px">${starsFor(i.review.overall)}</div>
         <div class="genres">${(i.genres || []).slice(0, 5).map(g => `<span>${esc(g)}</span>`).join("")}</div>
       </div>
@@ -294,20 +317,7 @@ function drawDetail(w, id, keepScroll) {
     <div class="section"><div class="seg" id="status">${STATUSES.map(s =>
       `<button data-s="${s.id}" class="${i.status === s.id ? "on" : ""}">${s.label}</button>`).join("")}</div></div>
 
-    ${i.kind !== "movie" ? `<div class="section"><h4>Progress</h4><div class="box">
-      <div class="prog">
-        <button class="btn" id="minus" aria-label="One episode back">−</button>
-        <div class="big">${seasons.length ? `Season ${i.progress.season}, episode ${i.progress.episode}` : `Episode ${i.progress.episode}${i.totalEpisodes ? ` of ${i.totalEpisodes}` : ""}`}
-          <small>${ep.total ? `${ep.watched} of ${ep.total} episodes watched` : `${ep.watched} watched`}</small></div>
-        <button class="btn primary" id="plus">+1</button>
-      </div>
-      ${ep.total ? `<div class="pbar"><i style="width:${Math.min(100, ep.watched / ep.total * 100)}%"></i></div>` : ""}
-      ${seasons.length ? `<div class="row" style="margin-top:12px">
-        <select id="seasonSel">${seasons.map(s => `<option value="${s.n}" ${s.n === i.progress.season ? "selected" : ""}>Season ${s.n} (${s.eps} eps)</option>`).join("")}</select>
-        <select id="epSel">${Array.from({ length: ((seasons.find(s => s.n === i.progress.season) || seasons[0]).eps) + 1 }, (_, n) =>
-          `<option value="${n}" ${n === i.progress.episode ? "selected" : ""}>${n === 0 ? "Not started" : "Episode " + n}</option>`).join("")}</select></div>` : ""}
-      ${!seasons.length && !i.totalEpisodes ? `<label class="label">Total episodes</label><input id="totalEps" inputmode="numeric" placeholder="Unknown">` : ""}
-    </div></div>` : ""}
+    ${i.kind !== "movie" ? progressHtml(i) : ""}
 
     <div class="section"><h4>My review</h4><div class="box">
       <div class="score"><b>${i.review.overall == null ? "–" : fmtScore(i.review.overall)}<small> / 10</small></b>
@@ -348,26 +358,9 @@ function drawDetail(w, id, keepScroll) {
     if (s === "completed") { if (!i.finishedAt) i.finishedAt = today(); finishProgress(i); }
     await save();
   });
-  if (i.kind !== "movie") {
-    d.querySelector("#plus").onclick = async () => {
-      if (i.status !== "watching" && i.status !== "completed") { i.status = "watching"; if (!i.startedAt) i.startedAt = today(); }
-      const r = nextEpisode(i);
-      await save();
-      if (r === "done" && i.status !== "completed") {
-        if (await confirmSheet("All caught up", `That was the last episode${i.totalEpisodes || seasons.length ? "" : " we know of"}. Mark ${i.title} as completed?`, "Mark completed")) {
-          i.status = "completed"; if (!i.finishedAt) i.finishedAt = today(); await save();
-        }
-      }
-    };
-    d.querySelector("#minus").onclick = async () => { prevEpisode(i); await save(); };
-    const ss = d.querySelector("#seasonSel");
-    if (ss) {
-      ss.onchange = async () => { i.progress.season = +ss.value; i.progress.episode = 0; await save(); };
-      d.querySelector("#epSel").onchange = async e => { i.progress.episode = +e.target.value; await save(); };
-    }
-    const te = d.querySelector("#totalEps");
-    if (te) te.onchange = async () => { i.totalEpisodes = parseInt(te.value, 10) || 0; await save(); };
-  }
+  if (i.kind !== "movie") wireProgress(w, d, i, save);
+  const sl = d.querySelector("#seriesLink");
+  if (sl) sl.onclick = () => openSeries(i.series);
   const ov = d.querySelector("#overall");
   ov.oninput = () => { ov.classList.remove("unset"); d.querySelector(".score b").innerHTML = `${fmtScore(+ov.value)}<small> / 10</small>`; };
   ov.onchange = async () => { i.review.overall = +ov.value; await save(); };
@@ -395,11 +388,215 @@ function drawDetail(w, id, keepScroll) {
   if (ovEl) ovEl.onclick = () => ovEl.classList.toggle("clip");
 }
 
+/* ---------------- Episode list ---------------- */
+UI.viewSeason = {};
+function viewedSeason(i) {
+  const ss = seasonList(i);
+  let n = UI.viewSeason[i.id];
+  if (!ss.find(s => s.n === n)) { const nx = nextUp(i); n = nx ? nx.n : (ss.length ? ss[ss.length - 1].n : 1); }
+  return n;
+}
+function progressHtml(i) {
+  const ss = seasonList(i);
+  const ep = episodeCount(i);
+  const nx = nextUp(i);
+  const last = lastWatched(i);
+  const multi = i.kind === "show" && showSeasons(i).length > 0;
+  const head = i.status === "completed" ? "Completed" : last ? (multi ? `Last watched: S${last.n} E${last.e}` : `Last watched: episode ${last.e}`) : "Not started";
+  const n = viewedSeason(i);
+  const s = ss.find(x => x.n === n) || { n, eps: 0, open: true };
+  const w = watchedIn(i, n);
+  const shown = s.open ? Math.max(s.eps, w.length ? w[w.length - 1] + 1 : 1) : s.eps;
+  const titles = (i.epTitles || {})[String(n)] || [];
+  const nxLabel = nx ? (multi ? `S${nx.n} E${nx.e}` : `episode ${nx.e}`) : "";
+  return `<div class="section"><h4>Episodes</h4><div class="box">
+    <div class="prog"><div class="big">${esc(head)}<small>${ep.total ? `${ep.watched} of ${ep.total} episodes watched` : `${ep.watched} watched`}</small></div></div>
+    ${ep.total ? `<div class="pbar"><i style="width:${Math.min(100, ep.watched / ep.total * 100)}%"></i></div>` : ""}
+    <div class="epbar">
+      ${nx ? `<button class="btn primary" id="plus">Watched ${esc(nxLabel)}</button>` : ""}
+      ${ep.total && (nx || i.status !== "completed") ? `<button class="btn" id="markAll">Mark all watched</button>` : ""}
+    </div>
+    ${multi && ss.length > 1 ? `<div class="seasons" id="seasons">${ss.map(x => {
+      const full = watchedIn(i, x.n).filter(e => e <= x.eps).length >= x.eps;
+      return `<button data-n="${x.n}" class="${x.n === n ? "on" : ""} ${full ? "full" : ""}">Season ${x.n}</button>`; }).join("")}</div>` : ""}
+    ${shown ? `<div class="seasonhead"><span>${multi ? `Season ${n}: ` : ""}${w.filter(e => s.open || e <= s.eps).length} of ${s.open ? "?" : s.eps} watched</span>
+      <span>${w.length >= s.eps && !s.open ? `<button class="link" id="clearSeason">Untick ${multi ? "season" : "all"}</button>` : `<button class="link" id="fillSeason">Tick ${multi ? "season" : "all"}</button>`}</span></div>
+    <div class="eps" id="eps">${Array.from({ length: shown }, (_, k) => {
+      const e = k + 1, on = w.includes(e), isNext = nx && nx.n === n && nx.e === e;
+      return `<button class="ep ${on ? "on" : ""} ${isNext ? "next" : ""}" data-e="${e}"><span class="ck">\u2713</span><span class="num">E${e}</span><span class="nm">${esc(titles[k] || "Episode " + e)}</span></button>`;
+    }).join("")}</div>` : ""}
+    ${!multi && !i.totalEpisodes ? `<label class="label">Total episodes (if known)</label><input id="totalEps" inputmode="numeric" placeholder="Unknown">` : ""}
+  </div></div>`;
+}
+function wireProgress(w, d, i, save) {
+  const n = viewedSeason(i);
+  const startWatching = () => { if (i.status === "plan" || i.status === "dropped") { i.status = "watching"; if (!i.startedAt) i.startedAt = today(); } };
+  const offerDone = async () => {
+    const ep = episodeCount(i);
+    if (i.status === "completed" || !ep.total || ep.watched < ep.total) return;
+    if (await confirmSheet("All caught up", `Every episode is ticked. Mark ${i.title} as completed?`, "Mark completed")) {
+      i.status = "completed"; if (!i.finishedAt) i.finishedAt = today(); await save();
+    }
+  };
+  const plus = d.querySelector("#plus");
+  if (plus) plus.onclick = async () => {
+    startWatching();
+    const nx = nextUp(i);
+    nextEpisode(i);
+    if (nx) UI.viewSeason[i.id] = nx.n;
+    await save(); await offerDone();
+  };
+  const all = d.querySelector("#markAll");
+  if (all) all.onclick = async () => {
+    markAllWatched(i);
+    if (i.status !== "completed" && await confirmSheet("Mark all watched", `Every episode of ${i.title} is ticked. Mark it completed too?`, "Mark completed")) {
+      i.status = "completed"; if (!i.startedAt) i.startedAt = today(); if (!i.finishedAt) i.finishedAt = today();
+    }
+    await save();
+  };
+  d.querySelectorAll("#seasons button").forEach(b => b.onclick = () => { UI.viewSeason[i.id] = +b.dataset.n; drawDetail(w, i.id, true); });
+  d.querySelectorAll("#eps .ep").forEach(b => b.onclick = async () => {
+    toggleEpisode(i, n, +b.dataset.e);
+    if (isWatched(i, n, +b.dataset.e)) startWatching();
+    UI.viewSeason[i.id] = n;
+    await save(); await offerDone();
+  });
+  const fs = d.querySelector("#fillSeason");
+  if (fs) fs.onclick = async () => {
+    const s = seasonList(i).find(x => x.n === n);
+    if (s && s.open) setWatched(i, n, Array.from({ length: Math.max(...watchedIn(i, n), 0) }, (_, k) => k + 1)); else markSeason(i, n, true);
+    startWatching(); UI.viewSeason[i.id] = n; await save(); await offerDone();
+  };
+  const cs = d.querySelector("#clearSeason");
+  if (cs) cs.onclick = async () => { markSeason(i, n, false); UI.viewSeason[i.id] = n; await save(); };
+  const te = d.querySelector("#totalEps");
+  if (te) te.onchange = async () => { i.totalEpisodes = parseInt(te.value, 10) || 0; await save(); };
+  // Episode titles for TMDB shows: fetched once per season when there's signal, then kept.
+  if (i.source === "tmdb" && i.kind === "show" && showSeasons(i).length && !((i.epTitles || {})[String(n)]) && navigator.onLine && Store.settings.tmdbKey) {
+    const key = i.id + ":" + n;
+    UI.titleTries = UI.titleTries || new Set();
+    if (!UI.titleTries.has(key)) {
+      UI.titleTries.add(key);
+      tmdbSeasonTitles(i.sourceId, n).then(async t => {
+        if (!t.length) return;
+        i.epTitles = Object.assign({}, i.epTitles, { [String(n)]: t });
+        await Store.put(i); refreshDetail(i.id);
+      }).catch(() => { });
+    }
+  }
+}
+
+/* ---------------- Series ---------------- */
+function openSeries(name) {
+  const w = pushLayer(`<div class="pagebar"><button class="back" data-back>${ICON.back}Back</button><h2></h2>
+    <button class="iconbtn" data-more aria-label="More">${ICON.more}</button></div><div class="wrap" id="series"></div>`, "page", () => render());
+  w.querySelector("[data-back]").onclick = () => popLayer();
+  let cur = name;
+  const draw = () => {
+    const ms = seriesMembers(Store.items, cur);
+    if (!ms.length) { popLayer(); return; }
+    w.querySelector(".pagebar h2").textContent = cur;
+    const eps = ms.filter(i => i.kind !== "movie").map(episodeCount).reduce((a, c) => ({ w: a.w + c.watched, t: a.t + c.total }), { w: 0, t: 0 });
+    const scored = ms.filter(i => i.review.overall != null);
+    const done = ms.filter(i => i.status === "completed").length;
+    w.querySelector("#series").innerHTML = `
+      <h3 style="margin:0 0 4px;font-size:22px">${esc(cur)}</h3>
+      <div class="meta">${ms.length} titles \u00b7 ${done} completed${eps.t ? ` \u00b7 ${eps.w} of ${eps.t} episodes` : ""}${scored.length ? ` \u00b7 average ${fmtScore(Math.round(scored.reduce((a, i) => a + i.review.overall, 0) / scored.length * 10) / 10)}` : ""}</div>
+      <div class="section">${ms.map(i => {
+        const ep = episodeCount(i);
+        const st = [kindOf(i.kind).one, i.kind === "anime" ? i.format : "", i.year].filter(Boolean).join(" \u00b7 ");
+        const prog = i.kind !== "movie" && ep.total ? ` \u00b7 ${ep.watched}/${ep.total} eps` : "";
+        return `<button class="member" data-id="${esc(i.id)}"><div class="poster" data-poster="${i.hasPoster ? esc(i.id) : ""}"><span class="ph" style="font-size:10px">${esc(i.title)}</span></div>
+          <span class="info"><b>${esc(i.title)}</b><span class="meta">${esc(st)}</span><br><span class="meta">${esc(statusLabel(i.status) + prog)}</span></span>
+          ${i.review.overall != null ? `<span class="sc">${fmtScore(i.review.overall)}</span>` : ""}</button>`;
+      }).join("")}</div>
+      <button class="btn primary wide" id="addTo">Add titles from my list</button>
+      <p class="note">Titles in a series share one card in each tab. Open a title and use the \u2022\u2022\u2022 button to take it out.</p>`;
+    lazyPosters(w.querySelector("#series"));
+    w.querySelectorAll(".member").forEach(b => b.onclick = () => openDetail(b.dataset.id));
+    w.querySelector("#addTo").onclick = () => pickForSeries(cur, draw);
+  };
+  UI.stack[UI.stack.length - 1].redraw = draw;
+  w.querySelector("[data-more]").onclick = async () => {
+    const a = await chooseSheet(cur, [{ id: "rename", label: "Rename series" }, { id: "ungroup", label: "Ungroup (keeps every title)" }], null);
+    if (a === "rename") {
+      const nn = await askText("Rename series", cur, "Save");
+      if (nn && nn !== cur) { for (const i of seriesMembers(Store.items, cur)) { i.series = nn; await Store.put(i); } cur = nn; draw(); }
+    } else if (a === "ungroup") {
+      if (await confirmSheet("Ungroup this series?", "Every title stays in your list; they just show as separate cards again.", "Ungroup", true)) {
+        for (const i of seriesMembers(Store.items, cur)) { i.series = ""; await Store.put(i); }
+        popLayer();
+      }
+    }
+  };
+  draw();
+}
+function askText(title, value, yes) {
+  return new Promise(res => {
+    let done = false;
+    const w = pushLayer(`<h3>${esc(title)}</h3><input id="askT" value="${esc(value || "")}">
+      <button class="btn primary wide" id="askY">${esc(yes)}</button><button class="btn wide" id="askN">Cancel</button>`, "sheet", () => { if (!done) res(null); });
+    const inp = w.querySelector("#askT");
+    setTimeout(() => { inp.focus(); inp.select(); }, 100);
+    const ok = () => { const v = inp.value.trim(); if (!v) return; done = true; popLayer(); res(v); };
+    w.querySelector("#askY").onclick = ok;
+    inp.onkeydown = e => { if (e.key === "Enter") ok(); };
+    w.querySelector("#askN").onclick = () => { done = true; popLayer(); res(null); };
+  });
+}
+/* Pick titles (any tab) to add to a series. */
+function pickForSeries(name, after) {
+  const chosen = new Set();
+  const w = pushLayer(`<h3>Add to ${esc(name)}</h3><input id="pf" type="search" placeholder="Search your list">
+    <div id="pl" style="margin-top:8px"></div><button class="btn primary wide" id="pAdd" disabled>Add</button>`, "sheet");
+  const draw = () => {
+    const q = w.querySelector("#pf").value.trim().toLowerCase();
+    const list = sortItems(Store.items.filter(i => i.series !== name && (!q || (i.title + " " + i.altTitle).toLowerCase().includes(q))), "title").slice(0, 80);
+    w.querySelector("#pl").innerHTML = list.length ? list.map(i => `<button class="pick ${chosen.has(i.id) ? "on" : ""}" data-id="${esc(i.id)}"><span class="ck">\u2713</span>
+      <span>${esc(i.title)}<br><small>${esc([kindOf(i.kind).one, i.year, i.series ? "in " + i.series : ""].filter(Boolean).join(" \u00b7 "))}</small></span></button>`).join("") : '<p class="note">Nothing else to add.</p>';
+    w.querySelectorAll(".pick").forEach(b => b.onclick = () => { chosen.has(b.dataset.id) ? chosen.delete(b.dataset.id) : chosen.add(b.dataset.id); draw(); });
+    const btn = w.querySelector("#pAdd");
+    btn.disabled = !chosen.size; btn.textContent = chosen.size ? `Add ${chosen.size}` : "Add";
+  };
+  w.querySelector("#pf").oninput = draw;
+  w.querySelector("#pAdd").onclick = async () => {
+    for (const id of chosen) { const i = Store.get(id); i.series = name; await Store.put(i); }
+    popLayer(); toast(`Added to ${name}`); after && after();
+  };
+  draw();
+}
+async function chooseSeries(i) {
+  const names = seriesNames(Store.items).filter(n => n !== i.series);
+  const opts = names.map(n => ({ id: "s:" + n, label: `${n} (${seriesMembers(Store.items, n).length})` }));
+  opts.unshift({ id: "new", label: "New series..." });
+  const a = await chooseSheet(`Put ${i.title} in a series`, opts, null);
+  if (!a) return null;
+  if (a === "new") return askText("Name the series", baseTitle(i.title), "Create");
+  return a.slice(2);
+}
+/* After adding a title: offer to group it with related titles already in the list. */
+async function suggestSeries(item) {
+  const s = seriesSuggestion(item, Store.items);
+  if (!s || item.series === s.name) return;
+  const loose = s.others.filter(o => !o.series);
+  const names = loose.map(o => o.title).slice(0, 3).join(", ");
+  const text = loose.length
+    ? `${names}${loose.length > 3 ? " and more" : ""} ${loose.length > 1 ? "are" : "is"} from the same series. Group them with ${item.title} as "${s.name}"? They'll share one card.`
+    : `It's part of your "${s.name}" series. Add it there?`;
+  if (!(await confirmSheet("Same series?", text, "Group them"))) return;
+  item.series = s.name; await Store.put(item);
+  for (const o of loose) { o.series = s.name; await Store.put(o); }
+  toast(`Grouped as ${s.name}`);
+  refreshDetail(item.id);
+}
+
 async function moreMenu(id) {
   const i = Store.get(id);
   const opts = [];
   for (const k of KINDS) if (k.id !== i.kind) opts.push({ id: "move-" + k.id, label: `Move to ${k.label}` });
   if (i.source !== "manual") opts.push({ id: "refresh", label: "Refresh info and poster" });
+  opts.push({ id: "series", label: i.series ? "Move to another series" : "Add to a series" });
+  if (i.series) opts.push({ id: "unseries", label: `Take out of ${i.series}` });
   opts.push({ id: "poster", label: "Use my own poster image" });
   opts.push({ id: "rename", label: "Edit title and year" });
   opts.push({ id: "delete", label: "Remove from WatchVault" });
@@ -408,7 +605,7 @@ async function moreMenu(id) {
   if (a.startsWith("move-")) {
     const to = a.slice(5);
     i.kind = to;
-    if (to === "movie") i.totalEpisodes = 0;
+    if (to === "movie") { i.totalEpisodes = 0; i.watched = {}; }
     await Store.put(i);
     toast(`Moved to ${kindOf(to).label}`);
     refreshDetail(id);
@@ -419,6 +616,11 @@ async function moreMenu(id) {
     }
     if (i.posterUrl && await Posters.save(i.id, i.posterUrl)) { i.hasPoster = true; await Store.put(i); }
     toast("Updated"); refreshDetail(id);
+  } else if (a === "series") {
+    const name = await chooseSeries(i);
+    if (name) { i.series = name; await Store.put(i); toast(`In series ${name}`); refreshDetail(id); }
+  } else if (a === "unseries") {
+    i.series = ""; await Store.put(i); refreshDetail(id);
   } else if (a === "poster") {
     const inp = document.createElement("input");
     inp.type = "file"; inp.accept = "image/*";
@@ -640,12 +842,13 @@ const TIPS = {
     "Tap a poster to rate it and write why you liked it." ] },
   show: { title: "Shows", items: [
     "<b>+</b> searches TMDB and adds a show with its seasons and episode counts.",
-    "Shows you're watching show where you are (like S2 E5) and a progress bar on the poster.",
-    "Open a show and tap <b>+1</b> after each episode. It moves to the next season on its own, and offers to mark the show completed after the last one." ] },
+    "Shows you're watching show the last episode you saw (like S2 E5) and a progress bar on the poster.",
+    "Open a show to see every episode, season by season. Tap an episode to tick it, or use <b>Watched S2 E6</b> for the next one and <b>Mark all watched</b> for the lot.",
+    "A card with a number in gold is a <b>series</b>: several titles grouped together. Tap it to see them all." ] },
   anime: { title: "Anime", items: [
     "<b>+</b> searches AniList. No key needed.",
-    "Each anime season, movie or OVA is its own entry, the way AniList lists them. The format shows under the poster.",
-    "Track episodes with <b>+1</b> on the title's page, and rate it the same way as movies and shows.",
+    "Each anime season, movie or OVA is its own entry, the way AniList lists them. When you add one that's related to something you have, WatchVault offers to group them into one <b>series</b> card (like all of Overlord).",
+    "Tick episodes on the title's page, and rate it the same way as movies and shows.",
     "Something from TMDB that's really anime (or the other way round)? Open it, tap the \u2022\u2022\u2022 button and Move to Anime." ] },
   settings: { title: "Me", items: [
     "Your numbers: titles in each tab, completed, episodes watched and your average score.",
@@ -653,11 +856,12 @@ const TIPS = {
     "<b>Review categories</b>: rename, reorder, add or remove the categories you score (story, characters, and so on).",
     "<b>Backup</b>: one file with your list, reviews and posters. Restore it on a new phone, iPhone or Android." ] },
   detail: { title: "A title's page", items: [
-    "The four buttons at the top set its list: Watching, Completed, Plan to Watch or Dropped.",
+    "The four buttons at the top set its list: Watching, Completed, Plan to Watch or Dropped. Completed stays Completed until you change it.",
+    "<b>Episodes</b> (shows and anime): every episode is listed with a tick. Season buttons let you look through seasons without changing anything.",
     "<b>My review</b>: an overall score out of 10 plus a score for each category. Tap a category's slider to rate it; categories you skip stay blank. Use my category average fills the overall score for you.",
     "<b>Why I liked it</b> and <b>Notes</b> save as you type.",
     "<b>Details</b>: favorite, start and finish dates and rewatch count.",
-    "The \u2022\u2022\u2022 button moves it to another tab, refreshes its info, sets your own poster, or removes it." ] },
+    "The \u2022\u2022\u2022 button adds it to a series, moves it to another tab, refreshes its info, sets your own poster, or removes it." ] },
   add: { title: "Adding a title", items: [
     "Type a name. Results show as you type (this part needs signal).",
     "Tap a result, then pick which list it goes in. Its poster downloads once and stays on your phone.",
@@ -698,8 +902,15 @@ function openGuide() {
     </ul>
     <h4>3. Track episodes</h4>
     <ul>
-      <li>Open a show or anime and tap <b>+1</b> after each episode, or pick the season and episode from the lists.</li>
-      <li>After the last episode, WatchVault offers to mark it Completed. Marking something Completed fills in all episodes.</li>
+      <li>Open a show or anime. Every episode is listed; tap one to tick or untick it. Show titles come from TMDB the first time you open a season with signal.</li>
+      <li><b>Watched S2 E6</b> ticks the next episode. <b>Mark all watched</b> ticks everything. <b>Tick season</b> and <b>Untick season</b> do one season.</li>
+      <li>The season buttons only change which season you're looking at. Marking a title Completed ticks every episode, and it stays Completed until you pick another list.</li>
+    </ul>
+    <h4>Series</h4>
+    <ul>
+      <li>Group titles that belong together, like every season of an anime, or a show and its movies. A series shows as one card with a gold number in each tab it has titles in.</li>
+      <li>When you add an anime related to one you have (AniList) or a movie from the same collection (TMDB), WatchVault offers to group them.</li>
+      <li>To group by hand, open a title, tap \u2022\u2022\u2022 then <b>Add to a series</b>. On a series page, <b>Add titles from my list</b> adds several at once, and \u2022\u2022\u2022 renames or ungroups it.</li>
     </ul>
     <h4>4. Review</h4>
     <ul>
@@ -711,7 +922,7 @@ function openGuide() {
     <h4>5. Find things</h4>
     <ul>
       <li>Chips at the top filter by list, with counts. The search box filters by title or genre. The sort button orders by recently updated, recently added, title, your score or year.</li>
-      <li>A number on a poster is your score; a heart means favorite; a bar shows episode progress.</li>
+      <li>A number on a poster is your score; a gold number means a series and how many titles it has; a heart means favorite; a bar shows episode progress.</li>
     </ul>
     <h4>6. Back up</h4>
     <ul>
@@ -735,7 +946,7 @@ async function start() {
     UI.tab = b.dataset.tab; UI.status = "all"; UI.filter = ""; $("#filter").value = ""; window.scrollTo(0, 0); render();
   });
   $("#chips").onclick = e => { const c = e.target.closest(".chip"); if (c) { UI.status = c.dataset.status; render(); } };
-  $("#main").onclick = e => { const c = e.target.closest(".card"); if (c) openDetail(c.dataset.id); };
+  $("#main").onclick = e => { const c = e.target.closest(".card"); if (!c) return; if (c.dataset.series) openSeries(c.dataset.series); else openDetail(c.dataset.id); };
   $("#filter").oninput = e => { UI.filter = e.target.value; render(); };
   $("#addBtn").onclick = openAdd;
   $("#sortBtn").onclick = async () => {

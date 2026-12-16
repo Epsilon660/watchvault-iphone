@@ -1,7 +1,7 @@
 /* WatchVault core: storage, lookups (TMDB, AniList), posters, backups. No UI here. */
 "use strict";
 
-const APP_VERSION = "1.0";
+const APP_VERSION = "1.1";
 const DB_NAME = "watchvault";
 const DB_VERSION = 1;
 const IS_ANDROID = typeof window !== "undefined" && !!window.AndroidBridge;
@@ -66,6 +66,8 @@ const Store = {
   async load() {
     if (navigator.storage && navigator.storage.persist) { try { await navigator.storage.persist(); } catch (e) { } }
     this.items = await tx("items", "readonly", s => reqP(s.getAll()));
+    const moved = this.items.filter(migrateItem);
+    if (moved.length) await tx("items", "readwrite", s => { moved.forEach(i => s.put(i)); });
     this.settings = Object.assign(defaultSettings(), (await tx("meta", "readonly", s => reqP(s.get("settings")))) || {});
     if (!this.items.length && IS_ANDROID) await this.recoverFromAndroidMirror();
     return this;
@@ -134,7 +136,10 @@ function newItem(fields) {
     title: "", altTitle: "", year: "", overview: "", genres: [], format: "",
     runtime: 0, totalEpisodes: 0, seasons: [],
     status: "plan",
-    progress: { season: 1, episode: 0 },   // shows: last watched episode in that season; anime: episodes watched
+    watched: {},          // season number -> episode numbers checked off (see seasonList)
+    series: "",           // name of the series this title is grouped in, if any
+    related: [],          // AniList ids of sequels/prequels, for grouping suggestions
+    collection: null,     // TMDB movie collection { id, name }, for grouping suggestions
     review: { overall: null, cats: {}, why: "", notes: "" },
     startedAt: "", finishedAt: "", rewatches: 0, favorite: false,
     posterUrl: "", hasPoster: false,
@@ -142,51 +147,88 @@ function newItem(fields) {
   }, fields);
 }
 
+/* ---------------- Episodes ----------------
+   item.watched maps a season number to the episode numbers checked off, e.g. { "1": [1,2,3], "2": [1] }.
+   Anime and shows without TMDB season info use season "1". A title marked Completed counts as fully
+   watched whatever is checked, so browsing or unticking an episode never undoes Completed. */
+function showSeasons(item) { return (item.seasons || []).filter(s => s.n > 0 && s.eps > 0).sort((a, b) => a.n - b.n); }
+function seasonList(item) {
+  if (item.kind === "movie") return [];
+  const ss = item.kind === "show" ? showSeasons(item) : [];
+  if (ss.length) return ss;
+  const seen = (item.watched && item.watched["1"]) || [];
+  const known = item.totalEpisodes || 0;
+  return [{ n: 1, eps: known || Math.max(0, ...seen), open: !known }];   // open: total not known yet (still airing)
+}
+function watchedIn(item, n) { return ((item.watched || {})[String(n)] || []).slice().sort((a, b) => a - b); }
+function setWatched(item, n, list) {
+  item.watched = Object.assign({}, item.watched);
+  const u = Array.from(new Set(list)).filter(e => e > 0).sort((a, b) => a - b);
+  if (u.length) item.watched[String(n)] = u; else delete item.watched[String(n)];
+}
+function isWatched(item, n, e) { return watchedIn(item, n).includes(e); }
+function toggleEpisode(item, n, e) {
+  const w = watchedIn(item, n);
+  setWatched(item, n, w.includes(e) ? w.filter(x => x !== e) : w.concat(e));
+}
+function markSeason(item, n, on) {
+  const s = seasonList(item).find(x => x.n === n);
+  if (!s) return;
+  setWatched(item, n, on ? Array.from({ length: s.eps }, (_, i) => i + 1) : []);
+}
+function markAllWatched(item) { for (const s of seasonList(item)) if (s.eps) markSeason(item, s.n, true); }
+function finishProgress(item) { markAllWatched(item); }
+
 /* Episodes watched and total, for progress bars. */
 function episodeCount(item) {
   if (item.kind === "movie") return { watched: item.status === "completed" ? 1 : 0, total: 1 };
-  if (item.kind !== "show" || !showSeasons(item).length) {
-    return { watched: item.progress.episode || 0, total: item.totalEpisodes || 0 };
-  }
-  const seasons = showSeasons(item);
   let watched = 0, total = 0;
-  for (const s of seasons) {
+  for (const s of seasonList(item)) {
     total += s.eps;
-    if (s.n < item.progress.season) watched += s.eps;
-    else if (s.n === item.progress.season) watched += Math.min(item.progress.episode || 0, s.eps);
+    watched += s.open ? watchedIn(item, s.n).length : watchedIn(item, s.n).filter(e => e <= s.eps).length;
   }
+  if (item.status === "completed" && total) watched = total;
   return { watched, total };
 }
-
-/* Move a show or anime one episode forward. Returns "done" when the last episode is reached. */
-function showSeasons(item) { return (item.seasons || []).filter(s => s.n > 0 && s.eps > 0).sort((a, b) => a.n - b.n); }
+/* The episode after the furthest one checked off: { n, e } or null when everything is watched. */
+function nextUp(item) {
+  const ss = seasonList(item);
+  let last = null;
+  for (const s of ss) { const w = watchedIn(item, s.n); if (w.length) last = { n: s.n, e: w[w.length - 1] }; }
+  if (!last) return ss.length && (ss[0].eps || ss[0].open) ? { n: ss[0].n, e: 1 } : null;
+  const cur = ss.find(s => s.n === last.n);
+  if (cur.open || last.e < cur.eps) return { n: cur.n, e: last.e + 1 };
+  const nxt = ss.find(s => s.n > cur.n && s.eps);
+  if (nxt) return { n: nxt.n, e: 1 };
+  for (const s of ss) for (let e = 1; e <= s.eps; e++) if (!isWatched(item, s.n, e)) return { n: s.n, e };   // a skipped one
+  return null;
+}
+function lastWatched(item) {
+  let last = null;
+  for (const s of seasonList(item)) { const w = watchedIn(item, s.n); if (w.length) last = { n: s.n, e: w[w.length - 1] }; }
+  return last;
+}
+/* Check off the next episode. Returns "done" when that was the last one. */
 function nextEpisode(item) {
-  const seasons = item.kind === "show" ? showSeasons(item) : [];
-  if (!seasons.length) {
-    item.progress.episode = (item.progress.episode || 0) + 1;
-    if (item.totalEpisodes && item.progress.episode >= item.totalEpisodes) { item.progress.episode = item.totalEpisodes; return "done"; }
-    return "";
-  }
-  let cur = seasons.find(s => s.n === item.progress.season);
-  if (!cur) { cur = seasons[0]; item.progress.season = cur.n; item.progress.episode = 0; }
-  if ((item.progress.episode || 0) >= cur.eps) {
-    const next = seasons.find(s => s.n > cur.n);
-    if (!next) return "done";
-    cur = next; item.progress.season = next.n; item.progress.episode = 1;
-  } else item.progress.episode = (item.progress.episode || 0) + 1;
-  return cur === seasons[seasons.length - 1] && item.progress.episode >= cur.eps ? "done" : "";
+  const nx = nextUp(item);
+  if (!nx) return "done";
+  setWatched(item, nx.n, watchedIn(item, nx.n).concat(nx.e));
+  return nextUp(item) ? "" : "done";
 }
-function prevEpisode(item) {
-  const seasons = item.kind === "show" ? showSeasons(item) : [];
-  if (!seasons.length || item.progress.episode > 0) { item.progress.episode = Math.max(0, (item.progress.episode || 0) - 1); return; }
-  const before = seasons.filter(s => s.n < item.progress.season);
-  if (before.length) { const p = before[before.length - 1]; item.progress.season = p.n; item.progress.episode = p.eps - 1; }
-}
-/* Mark everything watched (used when a title is set to Completed). */
-function finishProgress(item) {
-  const seasons = item.kind === "show" ? showSeasons(item) : [];
-  if (seasons.length) { const l = seasons[seasons.length - 1]; item.progress.season = l.n; item.progress.episode = l.eps; }
-  else if (item.totalEpisodes) item.progress.episode = item.totalEpisodes;
+/* 1.0 stored a single position ({season, episode}); turn it into checked-off episodes. */
+function migrateItem(item) {
+  if (item.watched || item.kind === "movie") { if (!item.watched) item.watched = {}; return false; }
+  item.watched = {};
+  const p = item.progress || {};
+  const ss = item.kind === "show" ? showSeasons(item) : [];
+  if (ss.length) {
+    for (const s of ss) {
+      if (s.n < (p.season || 1)) markSeason(item, s.n, true);
+      else if (s.n === (p.season || 1) && p.episode) setWatched(item, s.n, Array.from({ length: Math.min(p.episode, s.eps) }, (_, i) => i + 1));
+    }
+  } else if (p.episode) setWatched(item, 1, Array.from({ length: p.episode }, (_, i) => i + 1));
+  if (item.status === "completed") markAllWatched(item);
+  return true;
 }
 
 function categoryAverage(item, categories) {
@@ -246,7 +288,9 @@ async function tmdbSearch(kind, q) {
 async function tmdbDetails(kind, id) {
   if (kind === "movie") {
     const d = await tmdbGet("/movie/" + id, { language: "en-US" });
-    return { genres: (d.genres || []).map(g => g.name), runtime: d.runtime || 0, overview: d.overview || "" };
+    const c = d.belongs_to_collection;
+    return { genres: (d.genres || []).map(g => g.name), runtime: d.runtime || 0, overview: d.overview || "",
+      collection: c ? { id: c.id, name: (c.name || "").replace(/ Collection$/i, "") } : null };
   }
   const d = await tmdbGet("/tv/" + id, { language: "en-US" });
   return {
@@ -258,10 +302,42 @@ async function tmdbDetails(kind, id) {
   };
 }
 
+/* Episode titles for one season, kept on the item so the list shows them offline later. */
+async function tmdbSeasonTitles(id, n) {
+  const d = await tmdbGet("/tv/" + id + "/season/" + n, { language: "en-US" });
+  return (d.episodes || []).map(e => e.name || "");
+}
+
+/* ---------------- Series: titles grouped together (anime seasons, a show and its movies...) ---------------- */
+function seriesNames(items) {
+  return Array.from(new Set(items.map(i => i.series).filter(Boolean))).sort((a, b) => a.localeCompare(b));
+}
+function seriesMembers(items, name) {
+  return items.filter(i => i.series === name).sort((a, b) => String(a.year || "9999").localeCompare(String(b.year || "9999")) || a.addedAt - b.addedAt);
+}
+/* A short series name from a title: "Overlord II" -> "Overlord", "Attack on Titan Season 3" -> "Attack on Titan". */
+function baseTitle(t) {
+  return String(t || "").replace(/\s*[:(\-].*$/, "").replace(/\s+(season|part|cour)\s*\d+.*$/i, "")
+    .replace(/\s+(\d+(st|nd|rd|th)\s+season|[IVX]+|\d+)$/i, "").trim() || String(t || "");
+}
+/* After adding a title: is something already in the list from the same series? Returns
+   { name, others } (others = titles not yet in that series) or null. */
+function seriesSuggestion(item, items) {
+  const rel = items.filter(o => o.id !== item.id && (
+    (item.source === "anilist" && o.source === "anilist" && ((item.related || []).includes(o.sourceId) || (o.related || []).includes(item.sourceId))) ||
+    (item.collection && o.collection && o.collection.id === item.collection.id)));
+  if (!rel.length) return null;
+  const named = rel.find(o => o.series);
+  const name = named ? named.series : (item.collection ? item.collection.name : baseTitle(rel.concat(item).sort((a, b) => String(a.year).localeCompare(String(b.year)))[0].title));
+  return { name, others: rel.filter(o => o.series !== name) };
+}
+
 /* ---------------- AniList (anime, no key) ---------------- */
 const ANILIST_QUERY = `query ($q: String) { Page(perPage: 20) { media(search: $q, type: ANIME, isAdult: false, sort: SEARCH_MATCH) {
   id title { romaji english } format episodes duration seasonYear startDate { year } genres status
-  coverImage { medium large } description(asHtml: false) } } }`;
+  coverImage { medium large } description(asHtml: false)
+  relations { edges { relationType node { id type } } } } } }`;
+const SERIES_LINKS = ["PREQUEL", "SEQUEL", "PARENT", "SIDE_STORY", "SPIN_OFF", "ALTERNATIVE", "SUMMARY"];
 const ANIME_FORMATS = { TV: "TV series", TV_SHORT: "TV short", MOVIE: "Movie", SPECIAL: "Special", OVA: "OVA", ONA: "ONA", MUSIC: "Music" };
 async function anilistSearch(q) {
   let r;
@@ -282,6 +358,7 @@ async function anilistSearch(q) {
     format: ANIME_FORMATS[m.format] || m.format || "",
     totalEpisodes: m.episodes || 0, runtime: m.duration || 0,
     genres: m.genres || [],
+    related: ((m.relations && m.relations.edges) || []).filter(e => e.node && e.node.type === "ANIME" && SERIES_LINKS.includes(e.relationType)).map(e => e.node.id),
     thumb: (m.coverImage && m.coverImage.medium) || "",
     posterUrl: (m.coverImage && (m.coverImage.large || m.coverImage.medium)) || "",
   }));
@@ -411,4 +488,4 @@ async function restoreBackup(d) {
   return { items: items.length, posters: Object.keys(posterBlobs).length };
 }
 
-if (typeof module !== "undefined") module.exports = { episodeCount, nextEpisode, prevEpisode, finishProgress, newItem, categoryAverage, sortItems, parseBackup };
+if (typeof module !== "undefined") module.exports = { episodeCount, nextEpisode, nextUp, lastWatched, toggleEpisode, markSeason, markAllWatched, seasonList, migrateItem, seriesSuggestion, finishProgress, newItem, categoryAverage, sortItems, parseBackup };
