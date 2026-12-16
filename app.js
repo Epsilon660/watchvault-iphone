@@ -70,8 +70,26 @@ function render() {
       seen.get(i.series).push(i);
     } else cards.push({ item: i });
   }
-  main.innerHTML = installBanner() + `<div class="grid">${cards.map(c => c.item ? cardHtml(c.item) : seriesCardHtml(c.series, seen.get(c.series))).join("")}</div>`;
+  const html = c => c.item ? cardHtml(c.item) : seriesCardHtml(c.series, seen.get(c.series));
+  if (UI.status !== "all") { main.innerHTML = installBanner() + `<div class="grid">${cards.map(html).join("")}</div>`; lazyPosters(main); return; }
+  // All: one section per list (Watching, Completed, Plan to Watch, Dropped). A series goes where it stands as a whole.
+  const groupOf = c => c.item ? c.item.status : seriesStatus(seen.get(c.series));
+  main.innerHTML = installBanner() + STATUSES.map(s => {
+    const cs = cards.filter(c => groupOf(c) === s.id);
+    return cs.length ? `<div class="lsec" data-group="${s.id}"><h4>${esc(s.label)} <small>${cs.length}</small></h4><div class="grid">${cs.map(html).join("")}</div></div>` : "";
+  }).join("");
   lazyPosters(main);
+}
+/* Where a series sits in the All view: Watching if anything is under way (or some done and some still planned),
+   Completed when all done, Plan to Watch when nothing started, Dropped when all dropped. */
+function seriesStatus(ms) {
+  const has = st => ms.some(i => i.status === st);
+  if (has("watching")) return "watching";
+  if (ms.every(i => i.status === "dropped")) return "dropped";
+  const live = ms.filter(i => i.status !== "dropped");
+  if (live.every(i => i.status === "completed")) return "completed";
+  if (live.every(i => i.status === "plan")) return "plan";
+  return "watching";
 }
 function cardHtml(i) {
   const ep = episodeCount(i);
@@ -995,6 +1013,9 @@ function showWelcome() {
 
 /* ---------------- What's new (shown once after an update) ---------------- */
 const CHANGES = [
+  { v: "1.3.2", items: [
+    "<b>All</b> is now split into sections: Watching, Completed, Plan to Watch and Dropped, each with its own row of posters. A series sits in one section for the whole series (Watching while any part is under way or some is still planned).",
+    "The chips at the top still show one list at a time." ] },
   { v: "1.3.1", items: [
     "<b>Typo search, tested against the real AniList:</b> misspelled words are fixed using titles in your own list first, then words from popular titles, so \"Legend of galatic\", \"Eminence in shadw\" and \"solo levling\" find the right show.",
     "Short names (AoT, JJK, LoGH) now put the real show first." ] },
@@ -1037,7 +1058,7 @@ function installBanner() { return IS_ANDROID || IS_STANDALONE ? "" : INSTALL_STE
 const TIPS = {
   movie: { title: "Movies", items: [
     "<b>+</b> searches TMDB and adds a movie. You pick Watching, Completed, Plan to Watch or Dropped.",
-    "The chips at the top filter by that list. The arrows button at the top right sorts by score, title, year and more.",
+    "All shows your Watching, Completed, Plan to Watch and Dropped titles in separate sections. The chips at the top show one list. The arrows button at the top right sorts by score, title, year and more.",
     "The search box filters what you already have, by title or genre.",
     "Tap a poster to rate it and write why you liked it. Hold it for a quick menu, or hold and drag it onto another to make a series." ] },
   show: { title: "Shows", items: [
@@ -1196,7 +1217,7 @@ function openGuide() {
     </ul>
     <h4>5. Find things</h4>
     <ul>
-      <li>Chips at the top filter by list, with counts. The search box filters by title or genre. The sort button orders by recently updated, recently added, title, your score or year.</li>
+      <li><b>All</b> shows separate sections for Watching, Completed, Plan to Watch and Dropped; a series sits in one section as a whole. Chips at the top show one list, with counts. The search box filters by title or genre. The sort button orders by recently updated, recently added, title, your score or year.</li>
       <li>A number on a poster is your score; a gold number means a series and how many titles it has; a heart means favorite; a bar shows episode progress.</li>
     </ul>
     <h4>6. Back up</h4>
