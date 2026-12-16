@@ -1,7 +1,7 @@
 /* WatchVault core: storage, lookups (TMDB, AniList), posters, backups. No UI here. */
 "use strict";
 
-const APP_VERSION = "1.2";
+const APP_VERSION = "1.2.1";
 const DB_NAME = "watchvault";
 const DB_VERSION = 1;
 const IS_ANDROID = typeof window !== "undefined" && !!window.AndroidBridge;
@@ -455,8 +455,13 @@ function correlation(xs, ys) {
   for (let k = 0; k < n; k++) { sxy += (xs[k] - mx) * (ys[k] - my); sxx += (xs[k] - mx) ** 2; syy += (ys[k] - my) ** 2; }
   return sxx && syy ? sxy / Math.sqrt(sxx * syy) : null;
 }
-function computeInsights(items, categories, kind) {
+function computeInsights(items, categories, kind, seriesData) {
   const list = items.filter(i => !kind || kind === "all" || i.kind === kind);
+  // Series count too: their own score, rewatches and favorite, when they have a title of this kind.
+  const sers = Object.entries(seriesData || {}).map(([name, info]) => ({ name, info, members: items.filter(i => i.series === name) }))
+    .filter(x => x.members.length && x.members.some(i => list.includes(i)) && x.info);
+  const titleMinutes = i => i.kind === "movie" ? (i.status === "completed" ? i.runtime || 0 : 0) : episodeCount(i).watched * (i.runtime || 0);
+  const asRow = x => ({ id: "series:" + x.name, series: x.name, title: x.name, year: "", isSeries: true, review: x.info.review || {}, rewatches: x.info.rewatches || 0, favorite: !!x.info.favorite });
   const scored = list.filter(i => i.review && i.review.overall != null);
   const by = (key, pick) => {
     const m = new Map();
@@ -483,14 +488,16 @@ function computeInsights(items, categories, kind) {
     if (i.kind === "movie") { if (i.status === "completed") minutes += (i.runtime || 0) * (1 + (i.rewatches || 0)); }
     else minutes += episodeCount(i).watched * (i.runtime || 0);
   }
+  for (const x of sers) minutes += (x.info.rewatches || 0) * x.members.filter(i => list.includes(i)).reduce((a, i) => a + titleMinutes(i), 0);
+  const srows = sers.map(asRow);
   const count = s => list.filter(i => i.status === s).length;
-  const ranked = scored.slice().sort((a, b) => b.review.overall - a.review.overall || a.title.localeCompare(b.title));
+  const ranked = scored.concat(srows.filter(r => r.review.overall != null)).sort((a, b) => b.review.overall - a.review.overall || a.title.localeCompare(b.title));
   const rg = genres.filter(g => g.rated >= 2).sort((a, b) => b.avg - a.avg || b.rated - a.rated);
   const dropped = by(i => i.status === "dropped" ? i.genres || [] : null).sort((a, b) => b.n - a.n);
   return {
     total: list.length, scoredCount: scored.length, avg: avgOf(scored.map(i => i.review.overall)),
     completed: count("completed"), watching: count("watching"), plan: count("plan"), dropped: count("dropped"),
-    favorites: list.filter(i => i.favorite).length, hours: Math.round(minutes / 60),
+    favorites: list.filter(i => i.favorite).length + srows.filter(r => r.favorite).length, hours: Math.round(minutes / 60),
     episodes: list.filter(i => i.kind !== "movie").reduce((a, i) => a + episodeCount(i).watched, 0),
     dist, kinds, formats: formats.sort((a, b) => b.n - a.n), decades,
     genresByCount: genres.slice().sort((a, b) => b.n - a.n || a.name.localeCompare(b.name)).slice(0, 10),
@@ -498,7 +505,7 @@ function computeInsights(items, categories, kind) {
     droppedGenres: dropped.slice(0, 5),
     cats: cats.filter(c => c.n), catDriver: cats.filter(c => c.corr != null && c.n >= 3).sort((a, b) => b.corr - a.corr)[0] || null,
     top: ranked.slice(0, 5), bottom: ranked.length > 5 ? ranked.slice(-3).reverse() : [],
-    rewatched: list.filter(i => i.rewatches > 0).sort((a, b) => b.rewatches - a.rewatches).slice(0, 5),
+    rewatched: list.concat(srows).filter(i => i.rewatches > 0).sort((a, b) => b.rewatches - a.rewatches).slice(0, 5),
   };
 }
 
