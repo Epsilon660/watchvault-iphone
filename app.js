@@ -1,0 +1,759 @@
+/* WatchVault screens. Data and lookups live in core.js. */
+"use strict";
+
+const $ = (s, el = document) => el.querySelector(s);
+const esc = s => String(s == null ? "" : s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const ICON = {
+  back: '<svg viewBox="0 0 24 24"><path d="m15 18-6-6 6-6"/></svg>',
+  up: '<svg viewBox="0 0 24 24"><path d="m6 15 6-6 6 6"/></svg>',
+  down: '<svg viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>',
+  x: '<svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg>',
+  more: '<svg viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.3"/><circle cx="12" cy="12" r="1.3"/><circle cx="19" cy="12" r="1.3"/></svg>',
+};
+const SORTS = [
+  { id: "updated", label: "Recently updated" }, { id: "added", label: "Recently added" },
+  { id: "title", label: "Title" }, { id: "score", label: "My score" }, { id: "year", label: "Release year" },
+];
+
+const UI = { tab: "movie", status: "all", filter: "", stack: [] };
+
+function toast(msg, ms = 2200) {
+  const t = $("#toast");
+  t.textContent = msg; t.classList.add("show");
+  clearTimeout(toast._t); toast._t = setTimeout(() => t.classList.remove("show"), ms);
+}
+function setTheme() {
+  let dark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+  if (IS_ANDROID) { try { dark = window.AndroidBridge.isDarkMode(); } catch (e) { } }
+  document.documentElement.dataset.theme = dark ? "dark" : "light";
+}
+function fmtScore(v) { return v == null ? "" : (Number.isInteger(v) ? String(v) : v.toFixed(1)); }
+function starsFor(v) {
+  if (v == null) return '<span style="color:var(--dim)">Not rated</span>';
+  const n = v / 2; let s = "";
+  for (let i = 1; i <= 5; i++) s += n >= i ? "★" : n >= i - 0.5 ? "⯪" : "☆";
+  return s;
+}
+function kindOf(id) { return KINDS.find(k => k.id === id); }
+function statusLabel(id) { return (STATUSES.find(s => s.id === id) || {}).label || ""; }
+
+/* ---------------- Library grid ---------------- */
+function render() {
+  document.querySelectorAll("#tabs button").forEach(b => b.classList.toggle("on", b.dataset.tab === UI.tab));
+  const isLib = UI.tab !== "settings";
+  $("#addBtn").style.display = isLib ? "" : "none";
+  $("#searchRow").style.display = isLib ? "" : "none";
+  $("#chips").style.display = isLib ? "" : "none";
+  $("#sortBtn").style.display = isLib ? "" : "none";
+  if (!isLib) { $("#title").textContent = "Me"; renderMe(); maybeTip("settings"); return; }
+  maybeTip(UI.tab);
+  $("#title").textContent = kindOf(UI.tab).label;
+  const mine = Store.items.filter(i => i.kind === UI.tab);
+  const counts = { all: mine.length };
+  for (const s of STATUSES) counts[s.id] = mine.filter(i => i.status === s.id).length;
+  $("#chips").innerHTML = [{ id: "all", label: "All" }].concat(STATUSES).map(s =>
+    `<button class="chip ${UI.status === s.id ? "on" : ""}" data-status="${s.id}">${s.label}<small>${counts[s.id]}</small></button>`).join("");
+  const q = UI.filter.trim().toLowerCase();
+  let list = mine.filter(i => (UI.status === "all" || i.status === UI.status) &&
+    (!q || (i.title + " " + i.altTitle + " " + (i.genres || []).join(" ")).toLowerCase().includes(q)));
+  list = sortItems(list, Store.settings.sort);
+  const main = $("#main");
+  if (!list.length) {
+    const what = kindOf(UI.tab).label.toLowerCase();
+    main.innerHTML = installBanner() + (mine.length
+      ? `<div class="empty"><b>Nothing here</b>No ${what} match.</div>`
+      : `<div class="empty"><b>No ${what} yet</b>Tap + to search and add your first one.</div>`);
+    return;
+  }
+  main.innerHTML = installBanner() + `<div class="grid">${list.map(cardHtml).join("")}</div>`;
+  lazyPosters(main);
+}
+function cardHtml(i) {
+  const ep = episodeCount(i);
+  const showBar = i.kind !== "movie" && i.status === "watching" && ep.total > 0;
+  const sub = i.kind === "movie" ? (i.year || "") :
+    i.status === "watching" ? progressShort(i) : [i.year, i.kind === "anime" ? i.format : ""].filter(Boolean).join(" · ");
+  return `<button class="card" data-id="${esc(i.id)}">
+    <div class="poster" data-poster="${i.hasPoster ? esc(i.id) : ""}">
+      ${i.review.overall != null ? `<span class="badge">${fmtScore(i.review.overall)}</span>` : ""}
+      ${i.favorite ? '<span class="fav">♥</span>' : ""}
+      <span class="ph">${esc(i.title)}</span>
+      ${showBar ? `<span class="bar"><i style="width:${Math.min(100, ep.watched / ep.total * 100)}%"></i></span>` : ""}
+    </div>
+    <div class="t">${esc(i.title)}</div><div class="s">${esc(sub)}</div></button>`;
+}
+function progressShort(i) {
+  if (i.kind === "show" && showSeasons(i).length) return `S${i.progress.season} E${i.progress.episode}`;
+  const ep = episodeCount(i);
+  return ep.total ? `Ep ${ep.watched} / ${ep.total}` : `Ep ${ep.watched}`;
+}
+
+let _io = null;
+function lazyPosters(root) {
+  const els = root.querySelectorAll("[data-poster]:not([data-poster=''])");
+  if (!("IntersectionObserver" in window)) { els.forEach(fillPoster); return; }
+  if (_io) _io.disconnect();
+  _io = new IntersectionObserver(es => es.forEach(e => { if (e.isIntersecting) { _io.unobserve(e.target); fillPoster(e.target); } }), { rootMargin: "400px" });
+  els.forEach(el => _io.observe(el));
+}
+async function fillPoster(el) {
+  const id = el.dataset.poster;
+  if (!id || el.querySelector("img")) return;
+  const u = await Posters.url(id);
+  if (!u) return;
+  const img = new Image();
+  img.alt = ""; img.src = u;
+  el.insertBefore(img, el.firstChild);
+}
+
+/* ---------------- Layer stack (pages and sheets) ---------------- */
+function pushLayer(html, cls, onClose) {
+  const layer = $("#layer");
+  const wrap = document.createElement("div");
+  wrap.className = "lyr";
+  wrap.innerHTML = cls === "sheet" ? `<div class="scrim"></div><div class="sheet"><div class="grab"></div>${html}</div>` : `<div class="page">${html}</div>`;
+  layer.appendChild(wrap);
+  UI.stack.push({ el: wrap, onClose });
+  if (cls === "sheet") wrap.querySelector(".scrim").onclick = () => popLayer();
+  return wrap;
+}
+function popLayer() {
+  const top = UI.stack.pop();
+  if (!top) return false;
+  top.el.remove();
+  if (top.onClose) top.onClose();
+  return true;
+}
+window.onAndroidBack = () => popLayer();
+
+function chooseSheet(title, options, current) {
+  return new Promise(res => {
+    let done = false;
+    const w = pushLayer(`<h3>${esc(title)}</h3>${options.map(o =>
+      `<button class="opt ${o.id === current ? "on" : ""}" data-v="${esc(o.id)}"><span>${esc(o.label)}</span>${o.id === current ? "<span>✓</span>" : ""}</button>`).join("")}`,
+      "sheet", () => { if (!done) res(null); });
+    w.querySelectorAll(".opt").forEach(b => b.onclick = () => { done = true; popLayer(); res(b.dataset.v); });
+  });
+}
+function confirmSheet(title, text, yes, danger) {
+  return new Promise(res => {
+    let done = false;
+    const w = pushLayer(`<h3>${esc(title)}</h3><p class="note">${esc(text)}</p>
+      <button class="btn wide ${danger ? "danger" : "primary"}" data-a="y">${esc(yes)}</button>
+      <button class="btn wide" data-a="n">Cancel</button>`, "sheet", () => { if (!done) res(false); });
+    w.querySelectorAll("[data-a]").forEach(b => b.onclick = () => { done = true; popLayer(); res(b.dataset.a === "y"); });
+  });
+}
+
+/* ---------------- Adding titles ---------------- */
+function openAdd() {
+  const kind = UI.tab;
+  const k = kindOf(kind);
+  const needsKey = kind !== "anime" && !Store.settings.tmdbKey;
+  const w = pushLayer(`<div class="pagebar"><button class="back" data-back>${ICON.back}Back</button><h2>Add ${k.one.toLowerCase()}</h2></div>
+    <div class="wrap">
+      <input id="q" type="search" placeholder="${kind === "anime" ? "Search AniList" : "Search TMDB"}" autocomplete="off" autocorrect="off" enterkeyhint="search">
+      ${needsKey ? `<p class="note warn">Searching movies and shows needs your free TMDB key. Add it under Me, TMDB key. You can still add a title by hand below.</p>` : ""}
+      <div class="results" id="results"></div>
+      <button class="btn wide" id="manual">Add by hand instead</button>
+    </div>`, "page");
+  w.querySelector("[data-back]").onclick = () => popLayer();
+  const input = w.querySelector("#q");
+  let timer = null, seq = 0;
+  const run = async () => {
+    const q = input.value.trim();
+    const box = w.querySelector("#results");
+    if (q.length < 2) { box.innerHTML = ""; return; }
+    const my = ++seq;
+    box.innerHTML = '<div class="spin"></div>';
+    try {
+      const res = kind === "anime" ? await anilistSearch(q) : await tmdbSearch(kind, q);
+      if (my !== seq) return;
+      if (!res.length) { box.innerHTML = '<p class="note">No matches. Try another spelling, or add it by hand.</p>'; return; }
+      box.innerHTML = res.map((r, n) => {
+        const have = Store.get(idFor(r));
+        const meta = [r.year, r.format, r.altTitle].filter(Boolean).join(" · ");
+        return `<button class="res" data-n="${n}"><span class="th" style="${r.thumb ? `background-image:url('${esc(r.thumb)}')` : ""}"></span>
+          <span class="info"><b>${esc(r.title)}</b><span class="meta">${esc(meta)}</span>${have ? `<span class="have">In your ${esc(kindOf(have.kind).label)} · ${esc(statusLabel(have.status))}</span>` : ""}</span></button>`;
+      }).join("");
+      box.querySelectorAll(".res").forEach(b => b.onclick = () => pickResult(res[+b.dataset.n]));
+    } catch (e) {
+      if (my !== seq) return;
+      const m = e.message === "OFFLINE" ? "No connection. Searching needs signal; your list works offline." :
+        e.message === "NOKEY" ? "Add your free TMDB key under Me first." :
+        e.message === "BADKEY" ? "TMDB didn't accept your key. Check it under Me." : "Search failed: " + e.message;
+      box.innerHTML = `<p class="note warn">${esc(m)}</p>`;
+    }
+  };
+  input.oninput = () => { clearTimeout(timer); timer = setTimeout(run, 450); };
+  input.onkeydown = e => { if (e.key === "Enter") { clearTimeout(timer); input.blur(); run(); } };
+  w.querySelector("#manual").onclick = () => openManual(kind, input.value.trim());
+  if (!Store.settings.tipsOff && !(Store.settings.tipsSeen || {}).add) maybeTip("add");
+  else setTimeout(() => input.focus(), 250);
+}
+function idFor(r) { return r.source === "tmdb" ? `tmdb-${r.kind === "movie" ? "movie" : "tv"}-${r.sourceId}` : `anilist-${r.sourceId}`; }
+
+async function pickResult(r) {
+  const existing = Store.get(idFor(r));
+  if (existing) { popLayer(); openDetail(existing.id); return; }
+  const status = await chooseSheet(`Add "${r.title}" as`, STATUSES, null);
+  if (!status) return;
+  const item = newItem({
+    id: idFor(r), kind: r.kind, source: r.source, sourceId: r.sourceId,
+    title: r.title, altTitle: r.altTitle, year: r.year, overview: r.overview, format: r.format || "",
+    genres: r.genres || [], totalEpisodes: r.totalEpisodes || 0, runtime: r.runtime || 0,
+    posterUrl: r.posterUrl, status,
+  });
+  if (status === "watching" || status === "completed") item.startedAt = today();
+  if (status === "completed") { item.finishedAt = today(); finishProgress(item); }
+  await Store.put(item);
+  popLayer();
+  UI.status = "all";
+  render();
+  openDetail(item.id);
+  // Details (genres, seasons) and the poster arrive in the background.
+  if (r.source === "tmdb") {
+    try {
+      Object.assign(item, await tmdbDetails(r.kind, r.sourceId));
+      if (status === "completed") finishProgress(item);
+      await Store.put(item);
+      refreshDetail(item.id);
+    } catch (e) { }
+  }
+  if (await Posters.save(item.id, item.posterUrl)) { item.hasPoster = true; await Store.put(item); render(); refreshDetail(item.id); }
+}
+function today() { const d = new Date(); return new Date(d - d.getTimezoneOffset() * 60000).toISOString().slice(0, 10); }
+
+function openManual(kind, title) {
+  const w = pushLayer(`<div class="pagebar"><button class="back" data-back>${ICON.back}Back</button><h2>Add by hand</h2></div>
+    <div class="wrap box">
+      <label class="label">Title</label><input id="m-title" value="${esc(title || "")}">
+      <label class="label">Year</label><input id="m-year" inputmode="numeric" maxlength="4">
+      ${kind !== "movie" ? `<label class="label">Total episodes (if known)</label><input id="m-eps" inputmode="numeric">` : ""}
+      <label class="label">Poster</label><input id="m-poster" type="file" accept="image/*">
+      <button class="btn primary wide" id="m-save">Add</button>
+    </div>`, "page");
+  w.querySelector("[data-back]").onclick = () => popLayer();
+  w.querySelector("#m-save").onclick = async () => {
+    const t = w.querySelector("#m-title").value.trim();
+    if (!t) { toast("Give it a title."); return; }
+    const status = await chooseSheet(`Add "${t}" as`, STATUSES, null);
+    if (!status) return;
+    const item = newItem({ kind, title: t, year: w.querySelector("#m-year").value.trim(), status,
+      totalEpisodes: kind !== "movie" ? (parseInt(w.querySelector("#m-eps").value, 10) || 0) : 0 });
+    if (status === "completed") { item.finishedAt = today(); finishProgress(item); }
+    const f = w.querySelector("#m-poster").files[0];
+    if (f) { await Posters.putBlob(item.id, await shrinkImage(f)); item.hasPoster = true; }
+    await Store.put(item);
+    popLayer(); popLayer();
+    render();
+    openDetail(item.id);
+  };
+}
+
+/* ---------------- Title page ---------------- */
+let _detailId = null;
+function openDetail(id) {
+  const w = pushLayer(`<div class="pagebar"><button class="back" data-back>${ICON.back}Back</button><h2></h2>
+    <button class="iconbtn" data-more aria-label="More">${ICON.more}</button></div><div class="wrap" id="detail"></div>`, "page", () => { _detailId = null; render(); });
+  w.querySelector("[data-back]").onclick = () => popLayer();
+  w.querySelector("[data-more]").onclick = () => moreMenu(id);
+  _detailId = id;
+  drawDetail(w, id);
+  maybeTip("detail");
+}
+function refreshDetail(id) {
+  if (_detailId !== id) return;
+  const top = UI.stack.find(s => s.el.querySelector("#detail"));
+  if (top) drawDetail(top.el, id, true);
+}
+function drawDetail(w, id, keepScroll) {
+  const i = Store.get(id);
+  if (!i) return;
+  const page = w.querySelector(".page");
+  const y = page.scrollTop;
+  const cats = Store.settings.categories;
+  const avg = categoryAverage(i, cats);
+  const ep = episodeCount(i);
+  const seasons = i.kind === "show" ? showSeasons(i) : [];
+  const meta = [i.year, i.kind === "anime" ? i.format : "", i.runtime ? `${i.runtime} min${i.kind !== "movie" ? " / ep" : ""}` : "",
+    seasons.length ? `${seasons.length} season${seasons.length > 1 ? "s" : ""}` : ""].filter(Boolean).join(" · ");
+  w.querySelector(".pagebar h2").textContent = i.title;
+  w.querySelector("#detail").innerHTML = `
+    <div class="hero">
+      <div class="poster" data-poster="${i.hasPoster ? esc(i.id) : ""}"><span class="ph">${esc(i.title)}</span></div>
+      <div>
+        <h3>${esc(i.title)}</h3>
+        ${i.altTitle ? `<div class="meta">${esc(i.altTitle)}</div>` : ""}
+        <div class="meta">${esc(meta)}</div>
+        <div class="stars" style="margin-top:8px">${starsFor(i.review.overall)}</div>
+        <div class="genres">${(i.genres || []).slice(0, 5).map(g => `<span>${esc(g)}</span>`).join("")}</div>
+      </div>
+    </div>
+
+    <div class="section"><div class="seg" id="status">${STATUSES.map(s =>
+      `<button data-s="${s.id}" class="${i.status === s.id ? "on" : ""}">${s.label}</button>`).join("")}</div></div>
+
+    ${i.kind !== "movie" ? `<div class="section"><h4>Progress</h4><div class="box">
+      <div class="prog">
+        <button class="btn" id="minus" aria-label="One episode back">−</button>
+        <div class="big">${seasons.length ? `Season ${i.progress.season}, episode ${i.progress.episode}` : `Episode ${i.progress.episode}${i.totalEpisodes ? ` of ${i.totalEpisodes}` : ""}`}
+          <small>${ep.total ? `${ep.watched} of ${ep.total} episodes watched` : `${ep.watched} watched`}</small></div>
+        <button class="btn primary" id="plus">+1</button>
+      </div>
+      ${ep.total ? `<div class="pbar"><i style="width:${Math.min(100, ep.watched / ep.total * 100)}%"></i></div>` : ""}
+      ${seasons.length ? `<div class="row" style="margin-top:12px">
+        <select id="seasonSel">${seasons.map(s => `<option value="${s.n}" ${s.n === i.progress.season ? "selected" : ""}>Season ${s.n} (${s.eps} eps)</option>`).join("")}</select>
+        <select id="epSel">${Array.from({ length: ((seasons.find(s => s.n === i.progress.season) || seasons[0]).eps) + 1 }, (_, n) =>
+          `<option value="${n}" ${n === i.progress.episode ? "selected" : ""}>${n === 0 ? "Not started" : "Episode " + n}</option>`).join("")}</select></div>` : ""}
+      ${!seasons.length && !i.totalEpisodes ? `<label class="label">Total episodes</label><input id="totalEps" inputmode="numeric" placeholder="Unknown">` : ""}
+    </div></div>` : ""}
+
+    <div class="section"><h4>My review</h4><div class="box">
+      <div class="score"><b>${i.review.overall == null ? "–" : fmtScore(i.review.overall)}<small> / 10</small></b>
+        ${i.review.overall != null ? '<button class="link" id="clearOverall">Clear</button>' : ""}</div>
+      <input type="range" id="overall" min="0" max="10" step="0.5" value="${i.review.overall ?? 5}" class="${i.review.overall == null ? "unset" : ""}">
+      ${avg != null && avg !== i.review.overall ? `<button class="link" id="useAvg">Use my category average (${fmtScore(avg)})</button>` : ""}
+      <div style="margin-top:10px">${cats.map(c => {
+        const v = i.review.cats[c.id];
+        return `<div class="cat"><div class="lbl"><span>${esc(c.name)}</span><span>${v == null ? '<span style="color:var(--dim);font-weight:400">Tap to rate</span>' : fmtScore(v)}${v != null ? `<button class="clear" data-clear="${esc(c.id)}">clear</button>` : ""}</span></div>
+          <input type="range" min="0" max="10" step="0.5" data-cat="${esc(c.id)}" value="${v ?? 5}" class="${v == null ? "unset" : ""}"></div>`;
+      }).join("")}</div>
+      <label class="label">Why I liked it (or didn't)</label>
+      <textarea id="why" placeholder="What stood out: the story, a character, the ending...">${esc(i.review.why)}</textarea>
+      <label class="label">Notes</label>
+      <textarea id="notes" placeholder="Anything else: who recommended it, where to watch, favorite episode...">${esc(i.review.notes)}</textarea>
+    </div></div>
+
+    <div class="section"><h4>Details</h4><div class="box">
+      <div class="toggle"><span>Favorite</span><button class="switch ${i.favorite ? "on" : ""}" id="fav" aria-label="Favorite"></button></div>
+      <div class="row" style="margin-top:6px"><div><label class="label">Started</label><input type="date" id="started" value="${esc(i.startedAt)}"></div>
+        <div><label class="label">Finished</label><input type="date" id="finished" value="${esc(i.finishedAt)}"></div></div>
+      <div class="row" style="margin-top:12px"><span>Times rewatched</span>
+        <div class="row" style="flex:none;gap:8px"><button class="btn" id="rwMinus">−</button><b style="min-width:20px;text-align:center">${i.rewatches || 0}</b><button class="btn" id="rwPlus">+</button></div></div>
+    </div></div>
+
+    ${i.overview ? `<div class="section"><h4>About</h4><div class="overview clip" id="ov">${esc(i.overview)}</div></div>` : ""}
+    <p class="note" style="margin-top:22px">${i.source === "tmdb" ? "Info from TMDB" : i.source === "anilist" ? "Info from AniList" : "Added by hand"}. Added ${new Date(i.addedAt).toLocaleDateString()}.</p>`;
+  if (keepScroll) page.scrollTop = y;
+  const d = w.querySelector("#detail");
+  fillPoster(d.querySelector("[data-poster]"));
+  const save = async (redraw = true) => { await Store.put(i); if (redraw) drawDetail(w, id, true); };
+
+  d.querySelectorAll("#status button").forEach(b => b.onclick = async () => {
+    const s = b.dataset.s;
+    if (s === i.status) return;
+    i.status = s;
+    if ((s === "watching" || s === "completed") && !i.startedAt) i.startedAt = today();
+    if (s === "completed") { if (!i.finishedAt) i.finishedAt = today(); finishProgress(i); }
+    await save();
+  });
+  if (i.kind !== "movie") {
+    d.querySelector("#plus").onclick = async () => {
+      if (i.status !== "watching" && i.status !== "completed") { i.status = "watching"; if (!i.startedAt) i.startedAt = today(); }
+      const r = nextEpisode(i);
+      await save();
+      if (r === "done" && i.status !== "completed") {
+        if (await confirmSheet("All caught up", `That was the last episode${i.totalEpisodes || seasons.length ? "" : " we know of"}. Mark ${i.title} as completed?`, "Mark completed")) {
+          i.status = "completed"; if (!i.finishedAt) i.finishedAt = today(); await save();
+        }
+      }
+    };
+    d.querySelector("#minus").onclick = async () => { prevEpisode(i); await save(); };
+    const ss = d.querySelector("#seasonSel");
+    if (ss) {
+      ss.onchange = async () => { i.progress.season = +ss.value; i.progress.episode = 0; await save(); };
+      d.querySelector("#epSel").onchange = async e => { i.progress.episode = +e.target.value; await save(); };
+    }
+    const te = d.querySelector("#totalEps");
+    if (te) te.onchange = async () => { i.totalEpisodes = parseInt(te.value, 10) || 0; await save(); };
+  }
+  const ov = d.querySelector("#overall");
+  ov.oninput = () => { ov.classList.remove("unset"); d.querySelector(".score b").innerHTML = `${fmtScore(+ov.value)}<small> / 10</small>`; };
+  ov.onchange = async () => { i.review.overall = +ov.value; await save(); };
+  const ua = d.querySelector("#useAvg");
+  if (ua) ua.onclick = async () => { i.review.overall = avg; await save(); };
+  const co = d.querySelector("#clearOverall");
+  if (co) co.onclick = async () => { i.review.overall = null; await save(); };
+  d.querySelectorAll("[data-cat]").forEach(r => {
+    r.oninput = () => { r.classList.remove("unset"); r.parentElement.querySelector(".lbl span:last-child").textContent = fmtScore(+r.value); };
+    r.onchange = async () => { i.review.cats[r.dataset.cat] = +r.value; await save(); };
+  });
+  d.querySelectorAll("[data-clear]").forEach(b => b.onclick = async () => { delete i.review.cats[b.dataset.clear]; await save(); });
+  for (const f of ["why", "notes"]) {
+    const t = d.querySelector("#" + f);
+    let timer = null;
+    t.oninput = () => { clearTimeout(timer); timer = setTimeout(() => { i.review[f] = t.value; Store.put(i); }, 600); };
+    t.onblur = () => { clearTimeout(timer); if (i.review[f] !== t.value) { i.review[f] = t.value; Store.put(i); } };
+  }
+  d.querySelector("#fav").onclick = async () => { i.favorite = !i.favorite; await save(); };
+  d.querySelector("#started").onchange = async e => { i.startedAt = e.target.value; await save(false); };
+  d.querySelector("#finished").onchange = async e => { i.finishedAt = e.target.value; await save(false); };
+  d.querySelector("#rwPlus").onclick = async () => { i.rewatches = (i.rewatches || 0) + 1; await save(); };
+  d.querySelector("#rwMinus").onclick = async () => { i.rewatches = Math.max(0, (i.rewatches || 0) - 1); await save(); };
+  const ovEl = d.querySelector("#ov");
+  if (ovEl) ovEl.onclick = () => ovEl.classList.toggle("clip");
+}
+
+async function moreMenu(id) {
+  const i = Store.get(id);
+  const opts = [];
+  for (const k of KINDS) if (k.id !== i.kind) opts.push({ id: "move-" + k.id, label: `Move to ${k.label}` });
+  if (i.source !== "manual") opts.push({ id: "refresh", label: "Refresh info and poster" });
+  opts.push({ id: "poster", label: "Use my own poster image" });
+  opts.push({ id: "rename", label: "Edit title and year" });
+  opts.push({ id: "delete", label: "Remove from WatchVault" });
+  const a = await chooseSheet(i.title, opts, null);
+  if (!a) return;
+  if (a.startsWith("move-")) {
+    const to = a.slice(5);
+    i.kind = to;
+    if (to === "movie") i.totalEpisodes = 0;
+    await Store.put(i);
+    toast(`Moved to ${kindOf(to).label}`);
+    refreshDetail(id);
+  } else if (a === "refresh") {
+    if (i.source === "tmdb") {
+      try { Object.assign(i, await tmdbDetails(i.kind === "movie" ? "movie" : "show", i.sourceId)); await Store.put(i); }
+      catch (e) { toast(e.message === "OFFLINE" ? "No connection." : e.message === "NOKEY" ? "Add your TMDB key under Me." : "Couldn't refresh: " + e.message); return; }
+    }
+    if (i.posterUrl && await Posters.save(i.id, i.posterUrl)) { i.hasPoster = true; await Store.put(i); }
+    toast("Updated"); refreshDetail(id);
+  } else if (a === "poster") {
+    const inp = document.createElement("input");
+    inp.type = "file"; inp.accept = "image/*";
+    inp.onchange = async () => {
+      const f = inp.files[0]; if (!f) return;
+      await Posters.putBlob(i.id, await shrinkImage(f));
+      i.hasPoster = true; await Store.put(i); refreshDetail(id);
+    };
+    inp.click();
+  } else if (a === "rename") {
+    const w = pushLayer(`<h3>Edit</h3><label class="label">Title</label><input id="e-t" value="${esc(i.title)}">
+      <label class="label">Year</label><input id="e-y" value="${esc(i.year)}" inputmode="numeric" maxlength="4">
+      <button class="btn primary wide" id="e-s">Save</button>`, "sheet");
+    w.querySelector("#e-s").onclick = async () => {
+      const t = w.querySelector("#e-t").value.trim();
+      if (t) i.title = t;
+      i.year = w.querySelector("#e-y").value.trim();
+      await Store.put(i); popLayer(); refreshDetail(id);
+    };
+  } else if (a === "delete") {
+    if (await confirmSheet("Remove this title?", `${i.title}, your score and notes will be deleted from this phone.`, "Remove", true)) {
+      await Store.remove(id); popLayer(); toast("Removed");
+    }
+  }
+}
+
+/* ---------------- Me tab: stats, TMDB key, categories, backup, about ---------------- */
+async function renderMe() {
+  const items = Store.items;
+  const done = items.filter(i => i.status === "completed");
+  const scored = items.filter(i => i.review.overall != null);
+  const eps = items.filter(i => i.kind !== "movie").reduce((a, i) => a + episodeCount(i).watched, 0);
+  const s = Store.settings;
+  const lastB = s.lastBackup ? new Date(s.lastBackup).toLocaleDateString() : "never";
+  const main = $("#main");
+  main.innerHTML = installBanner() + `
+    <div class="section" style="margin-top:0"><button class="btn primary wide" style="margin-top:0" id="guideBtn">How to use WatchVault</button>
+      <button class="btn wide" id="tipsBtn">Show the screen tips again</button></div>
+    <div class="section"><h4>Your numbers</h4></div>
+    <div class="stats">
+      ${KINDS.map(k => `<div class="stat"><b>${items.filter(i => i.kind === k.id).length}</b><span>${k.label}</span></div>`).join("")}
+      <div class="stat"><b>${done.length}</b><span>Completed</span></div>
+      <div class="stat"><b>${eps}</b><span>Episodes watched</span></div>
+      <div class="stat"><b>${scored.length ? fmtScore(Math.round(scored.reduce((a, i) => a + i.review.overall, 0) / scored.length * 10) / 10) : "–"}</b><span>Average score</span></div>
+    </div>
+
+    <div class="section"><h4>TMDB key (movies and shows)</h4><div class="box">
+      <p class="note" style="margin-top:0">Searching movies and shows uses TMDB, which asks each user for a free key. Anime search (AniList) needs nothing. The key stays on this phone.</p>
+      <input id="key" placeholder="Paste your TMDB API key" value="${esc(s.tmdbKey)}" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false">
+      <button class="btn primary wide" id="saveKey">Save and test key</button>
+      <details style="margin-top:10px"><summary class="link">How to get a free key (about 3 minutes)</summary>
+        <ol class="steps">
+          <li>Make a free account at <a href="https://www.themoviedb.org/signup" target="_blank" rel="noopener">themoviedb.org</a> and confirm your email.</li>
+          <li>Open <a href="https://www.themoviedb.org/settings/api" target="_blank" rel="noopener">Settings, API</a> and choose Create (or Request an API key).</li>
+          <li>Pick Developer, accept the terms, and fill in the short form. Type of use: Personal. App name: WatchVault. URL: the WatchVault page or "none".</li>
+          <li>Copy the "API Key" (the shorter one). The longer "Read Access Token" works too.</li>
+          <li>Paste it above and tap Save.</li>
+        </ol></details>
+    </div></div>
+
+    <div class="section"><h4>Review categories</h4><div class="box" id="cats">
+      ${s.categories.map((c, n) => `<div class="catedit"><input data-n="${n}" value="${esc(c.name)}">
+        <button data-up="${n}" aria-label="Move up">${ICON.up}</button><button data-del="${n}" aria-label="Remove">${ICON.x}</button></div>`).join("")}
+      <button class="btn wide" id="addCat">Add a category</button>
+      <p class="note">Each title gets an overall score plus a score for each of these. Renaming keeps scores; removing a category hides its scores.</p>
+    </div></div>
+
+    <div class="section"><h4>Backup</h4><div class="box">
+      <div class="toggle"><span>Include posters</span><button class="switch ${s.backupPosters !== false ? "on" : ""}" id="bkPosters"></button></div>
+      <button class="btn primary wide" id="backup">Back up now</button>
+      <button class="btn wide" id="restore">Restore from a backup</button>
+      <p class="note">Last backup: ${esc(lastB)}. A backup is one .json file that works on iPhone and Android. ${IS_ANDROID ? "It's saved to Documents/WatchVault." : "Save it to Files or iCloud Drive."} Your TMDB key isn't included.</p>
+    </div></div>
+
+    <div class="section"><h4>Posters</h4><div class="box">
+      <p class="note" style="margin-top:0" id="posterInfo">Counting...</p>
+      <button class="btn wide" id="missing">Download missing posters</button>
+    </div></div>
+
+    <div class="section"><h4>About</h4><div class="box">
+      <p style="margin-top:0"><b>WatchVault ${esc(IS_ANDROID ? androidVersion() : APP_VERSION)}</b><br>
+      <span class="note">Free movie, show and anime tracker. No account, no ads. Your list, reviews and posters stay on this phone and work offline. Only searching needs signal.</span></p>
+      <p class="note"><img class="tmdb-logo" src="tmdb-logo.svg" alt="TMDB"><br>This product uses the TMDB API but is not endorsed or certified by TMDB. Movie and show info and posters come from <a href="https://www.themoviedb.org" target="_blank" rel="noopener">themoviedb.org</a>.</p>
+      <p class="note">Anime info and posters come from <a href="https://anilist.co" target="_blank" rel="noopener">AniList</a>.</p>
+    </div></div>`;
+
+  $("#guideBtn").onclick = openGuide;
+  $("#tipsBtn").onclick = async () => { s.tipsSeen = {}; s.tipsOff = false; await Store.saveSettings(); toast("Tips will show again on each screen."); maybeTip("settings"); };
+  $("#saveKey").onclick = async () => {
+    const k = $("#key").value.trim();
+    s.tmdbKey = k; await Store.saveSettings();
+    if (!k) { toast("Key removed"); return; }
+    try { toast((await tmdbTestKey(k)) ? "Key works. Movie and show search is on." : "TMDB didn't accept that key. Check it and try again.", 3200); }
+    catch (e) { toast("Saved. Couldn't test it without a connection."); }
+  };
+  $("#cats").querySelectorAll("input[data-n]").forEach(inp => inp.onchange = async () => {
+    const n = +inp.dataset.n; const v = inp.value.trim();
+    if (v) { s.categories[n].name = v; await Store.saveSettings(); } else inp.value = s.categories[n].name;
+  });
+  $("#cats").querySelectorAll("[data-up]").forEach(b => b.onclick = async () => {
+    const n = +b.dataset.up; if (n === 0) return;
+    const c = s.categories; [c[n - 1], c[n]] = [c[n], c[n - 1]]; await Store.saveSettings(); renderMe();
+  });
+  $("#cats").querySelectorAll("[data-del]").forEach(b => b.onclick = async () => {
+    const n = +b.dataset.del;
+    if (!(await confirmSheet(`Remove "${s.categories[n].name}"?`, "Scores you gave in this category are kept in the data but hidden.", "Remove", true))) return;
+    s.categories.splice(n, 1); await Store.saveSettings(); renderMe();
+  });
+  $("#addCat").onclick = async () => {
+    s.categories.push({ id: "c" + Date.now().toString(36), name: "New category" });
+    await Store.saveSettings(); renderMe();
+    setTimeout(() => { const ins = $("#cats").querySelectorAll("input[data-n]"); const last = ins[ins.length - 1]; last.focus(); last.select(); }, 50);
+  };
+  $("#bkPosters").onclick = async () => { s.backupPosters = s.backupPosters === false; await Store.saveSettings(); renderMe(); };
+  $("#backup").onclick = doBackup;
+  $("#restore").onclick = doRestore;
+  $("#missing").onclick = async () => {
+    if (!navigator.onLine) { toast("Needs a connection."); return; }
+    toast("Downloading posters...");
+    const n = await fetchMissingPosters();
+    toast(n ? `Got ${n} poster${n > 1 ? "s" : ""}.` : "Nothing new to download.");
+    renderMe();
+  };
+  const bytes = await Posters.totalBytes();
+  const have = items.filter(i => i.hasPoster).length;
+  const missing = items.filter(i => !i.hasPoster && i.posterUrl).length;
+  const pi = $("#posterInfo");
+  if (pi) pi.textContent = `${have} poster${have === 1 ? "" : "s"} saved on this phone, ${(bytes / 1048576).toFixed(1)} MB.${missing ? ` ${missing} still to download.` : ""}`;
+}
+function androidVersion() { try { return window.AndroidBridge.version(); } catch (e) { return APP_VERSION; } }
+
+async function doBackup() {
+  const btn = $("#backup");
+  btn.disabled = true; btn.textContent = "Preparing...";
+  try {
+    const text = await makeBackup(Store.settings.backupPosters !== false);
+    const name = backupName();
+    if (IS_ANDROID) {
+      const r = JSON.parse(window.AndroidBridge.saveBackup(name, text));
+      if (!r.ok) throw new Error(r.error || "Couldn't save");
+      Store.settings.lastBackup = Date.now(); await Store.saveSettings();
+      toast(`Saved to ${r.where}`, 3500);
+      renderMe();
+      return;
+    }
+    const file = new File([text], name, { type: "application/json" });
+    const size = (file.size / 1048576).toFixed(1);
+    // Safari only lets a page share during a tap, so the file is ready before this second tap.
+    const w = pushLayer(`<h3>Backup ready</h3><p class="note">${esc(name)}, ${size} MB, ${Store.items.length} titles.</p>
+      <button class="btn primary wide" id="shareB">Save or share</button><button class="btn wide" id="dlB">Download instead</button>`, "sheet");
+    const mark = async () => { Store.settings.lastBackup = Date.now(); await Store.saveSettings(); };
+    w.querySelector("#shareB").onclick = async () => {
+      if (navigator.canShare && navigator.canShare({ files: [file] })) {
+        try { await navigator.share({ files: [file], title: name }); await mark(); popLayer(); renderMe(); }
+        catch (e) { if (e.name !== "AbortError") toast("Couldn't share. Try Download instead."); }
+      } else w.querySelector("#dlB").click();
+    };
+    w.querySelector("#dlB").onclick = async () => {
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(file); a.download = name;
+      document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+      await mark(); popLayer(); renderMe();
+    };
+  } catch (e) {
+    toast("Backup failed: " + e.message, 3500);
+  } finally {
+    if ($("#backup")) { $("#backup").disabled = false; $("#backup").textContent = "Back up now"; }
+  }
+}
+function doRestore() {
+  const inp = document.createElement("input");
+  inp.type = "file"; inp.accept = "application/json,.json";
+  inp.onchange = async () => {
+    const f = inp.files[0]; if (!f) return;
+    let d;
+    try { d = parseBackup(await f.text()); } catch (e) { toast(e.message, 3500); return; }
+    const when = d.exportedAt ? new Date(d.exportedAt).toLocaleDateString() : "an unknown date";
+    if (!(await confirmSheet("Restore this backup?", `It has ${d.items.length} titles from ${when}. It replaces everything in WatchVault on this phone now (${Store.items.length} titles).`, "Replace with backup", true))) return;
+    try {
+      const r = await restoreBackup(d);
+      toast(`Restored ${r.items} titles and ${r.posters} posters.`, 3500);
+      render();
+    } catch (e) { toast("Restore failed. Nothing was changed: " + e.message, 4000); }
+  };
+  document.body.appendChild(inp); inp.style.display = "none"; inp.click(); setTimeout(() => inp.remove(), 60000);
+}
+
+/* ---------------- First run ---------------- */
+function showWelcome() {
+  const w = pushLayer(`<div class="welcome">
+    <img src="icon-192.png" alt="">
+    <h2>WatchVault</h2>
+    <p>Track movies, shows and anime in one place. Rate each one overall and by story, characters, visuals and more, and write down why you liked it.</p>
+    <p>Posters download once when you add a title and stay on your phone, so your whole list works offline.</p>
+    <p><b style="color:var(--text)">Anime</b> search works right away. <b style="color:var(--text)">Movies and shows</b> need a free TMDB key, which you paste once under Me. The steps are there.</p>
+    ${IS_ANDROID || IS_STANDALONE ? "" : INSTALL_STEPS}
+    <button class="btn primary wide" id="go">Get started</button></div>`, "page", async () => { Store.settings.welcomed = true; await Store.saveSettings(); });
+  w.querySelector("#go").onclick = () => { popLayer(); maybeTip(UI.tab); };
+}
+
+/* ---------------- iPhone install banner (red) ---------------- */
+const INSTALL_STEPS = `<div class="install-red"><b>iPhone: add WatchVault to your Home Screen before you use it.</b>
+  <ol>
+    <li>Open this page in Safari.</li>
+    <li>Tap the Share button (the square with an arrow). On newer iPhones it's inside the \u2022\u2022\u2022 menu.</li>
+    <li>Tap <b>Add to Home Screen</b>, then <b>Add</b>.</li>
+    <li>Close Safari and open WatchVault from the new icon.</li>
+  </ol>
+  Titles added here in Safari stay in Safari and won't show up in the Home Screen app.</div>`;
+function installBanner() { return IS_ANDROID || IS_STANDALONE ? "" : INSTALL_STEPS; }
+
+/* ---------------- First-visit tips, one per screen ---------------- */
+const TIPS = {
+  movie: { title: "Movies", items: [
+    "<b>+</b> searches TMDB and adds a movie. You pick Watching, Completed, Plan to Watch or Dropped.",
+    "The chips at the top filter by that list. The arrows button at the top right sorts by score, title, year and more.",
+    "The search box filters what you already have, by title or genre.",
+    "Tap a poster to rate it and write why you liked it." ] },
+  show: { title: "Shows", items: [
+    "<b>+</b> searches TMDB and adds a show with its seasons and episode counts.",
+    "Shows you're watching show where you are (like S2 E5) and a progress bar on the poster.",
+    "Open a show and tap <b>+1</b> after each episode. It moves to the next season on its own, and offers to mark the show completed after the last one." ] },
+  anime: { title: "Anime", items: [
+    "<b>+</b> searches AniList. No key needed.",
+    "Each anime season, movie or OVA is its own entry, the way AniList lists them. The format shows under the poster.",
+    "Track episodes with <b>+1</b> on the title's page, and rate it the same way as movies and shows.",
+    "Something from TMDB that's really anime (or the other way round)? Open it, tap the \u2022\u2022\u2022 button and Move to Anime." ] },
+  settings: { title: "Me", items: [
+    "Your numbers: titles in each tab, completed, episodes watched and your average score.",
+    "<b>TMDB key</b>: paste your free key once so movie and show search works. The steps are right there.",
+    "<b>Review categories</b>: rename, reorder, add or remove the categories you score (story, characters, and so on).",
+    "<b>Backup</b>: one file with your list, reviews and posters. Restore it on a new phone, iPhone or Android." ] },
+  detail: { title: "A title's page", items: [
+    "The four buttons at the top set its list: Watching, Completed, Plan to Watch or Dropped.",
+    "<b>My review</b>: an overall score out of 10 plus a score for each category. Tap a category's slider to rate it; categories you skip stay blank. Use my category average fills the overall score for you.",
+    "<b>Why I liked it</b> and <b>Notes</b> save as you type.",
+    "<b>Details</b>: favorite, start and finish dates and rewatch count.",
+    "The \u2022\u2022\u2022 button moves it to another tab, refreshes its info, sets your own poster, or removes it." ] },
+  add: { title: "Adding a title", items: [
+    "Type a name. Results show as you type (this part needs signal).",
+    "Tap a result, then pick which list it goes in. Its poster downloads once and stays on your phone.",
+    "Can't find it, or no signal? <b>Add by hand</b> takes a title, year and your own poster photo." ] },
+};
+function maybeTip(screen) {
+  const s = Store.settings;
+  if (s.tipsOff || (s.tipsSeen || {})[screen] || !s.welcomed || !TIPS[screen]) return;
+  if (UI.stack.some(l => l.tip)) return;
+  if (screen !== "detail" && screen !== "add" && UI.stack.length) return;   // tab tips only on the bare tab
+  const t = TIPS[screen];
+  const w = pushLayer(`<div class="tip"><h3>${esc(t.title)}: what you can do here</h3><ul>${t.items.map(x => `<li>${x}</li>`).join("")}</ul>
+    <button class="btn primary wide" data-a="ok">Got it</button><button class="btn wide" data-a="off">Don't show tips again</button></div>`, "sheet", async () => {
+    s.tipsSeen = Object.assign({}, s.tipsSeen, { [screen]: true });
+    await Store.saveSettings();
+  });
+  UI.stack[UI.stack.length - 1].tip = true;
+  w.querySelector('[data-a="ok"]').onclick = () => popLayer();
+  w.querySelector('[data-a="off"]').onclick = async () => { s.tipsOff = true; popLayer(); toast("Tips are off. Turn them back on under Me."); };
+}
+
+/* ---------------- How-to guide ---------------- */
+function openGuide() {
+  const w = pushLayer(`<div class="pagebar"><button class="back" data-back>${ICON.back}Back</button><h2>How to use WatchVault</h2></div>
+  <div class="wrap guide">
+    ${installBanner()}
+    <h4>1. Set up</h4>
+    <ul>
+      <li><b>iPhone:</b> open WatchVault from its Home Screen icon, not from Safari. The Home Screen app and Safari keep separate lists.</li>
+      <li><b>Android:</b> install the APK once. Updates install over it and keep your list.</li>
+      <li><b>Anime</b> search works right away. For <b>movies and shows</b>, get a free TMDB key and paste it under Me, TMDB key. The steps are there; it takes about 3 minutes.</li>
+    </ul>
+    <h4>2. Add titles</h4>
+    <ul>
+      <li>Go to the Movies, Shows or Anime tab and tap <b>+</b>. Search, tap a result, and choose a list: Watching, Completed, Plan to Watch or Dropped.</li>
+      <li>The poster downloads once and is kept on your phone (about 20 KB each), so your list works with no signal.</li>
+      <li>Not in the search? Tap <b>Add by hand</b> and use your own poster photo if you like.</li>
+    </ul>
+    <h4>3. Track episodes</h4>
+    <ul>
+      <li>Open a show or anime and tap <b>+1</b> after each episode, or pick the season and episode from the lists.</li>
+      <li>After the last episode, WatchVault offers to mark it Completed. Marking something Completed fills in all episodes.</li>
+    </ul>
+    <h4>4. Review</h4>
+    <ul>
+      <li>Give an <b>overall score</b> out of 10, in half points. The stars are that score out of 5.</li>
+      <li>Score each <b>category</b> (story, characters, acting or voice acting, visuals or animation, soundtrack, rewatch value). Skip any that don't fit. <b>Use my category average</b> sets the overall score from them.</li>
+      <li>Write <b>why you liked it</b> (or didn't) and any <b>notes</b>. They save as you type.</li>
+      <li>Change the categories under Me, Review categories.</li>
+    </ul>
+    <h4>5. Find things</h4>
+    <ul>
+      <li>Chips at the top filter by list, with counts. The search box filters by title or genre. The sort button orders by recently updated, recently added, title, your score or year.</li>
+      <li>A number on a poster is your score; a heart means favorite; a bar shows episode progress.</li>
+    </ul>
+    <h4>6. Back up</h4>
+    <ul>
+      <li>Under Me, <b>Back up now</b> makes one .json file with your list, reviews and posters. ${IS_ANDROID ? "It's saved in Documents/WatchVault." : "Save it to Files or iCloud Drive."}</li>
+      <li><b>Restore from a backup</b> on any phone, iPhone or Android. It replaces what's there, so back up first if needed.</li>
+      <li>Deleting the app deletes its list. Back up now and then.</li>
+    </ul>
+    <h4>Privacy</h4>
+    <ul><li>No account and no ads. Your list never leaves your phone. Searches go to TMDB or AniList and posters come from them; nothing else is sent anywhere.</li></ul>
+  </div>`, "page");
+  w.querySelector("[data-back]").onclick = () => popLayer();
+}
+
+/* ---------------- Start ---------------- */
+async function start() {
+  setTheme();
+  if (window.matchMedia) window.matchMedia("(prefers-color-scheme: dark)").addEventListener?.("change", setTheme);
+  await Store.load();
+  document.querySelectorAll("#tabs button").forEach(b => b.onclick = () => {
+    if (UI.tab === b.dataset.tab) { window.scrollTo({ top: 0, behavior: "smooth" }); return; }
+    UI.tab = b.dataset.tab; UI.status = "all"; UI.filter = ""; $("#filter").value = ""; window.scrollTo(0, 0); render();
+  });
+  $("#chips").onclick = e => { const c = e.target.closest(".chip"); if (c) { UI.status = c.dataset.status; render(); } };
+  $("#main").onclick = e => { const c = e.target.closest(".card"); if (c) openDetail(c.dataset.id); };
+  $("#filter").oninput = e => { UI.filter = e.target.value; render(); };
+  $("#addBtn").onclick = openAdd;
+  $("#sortBtn").onclick = async () => {
+    const v = await chooseSheet("Sort by", SORTS, Store.settings.sort);
+    if (v) { Store.settings.sort = v; await Store.saveSettings(); render(); }
+  };
+  render();
+  if (!Store.settings.welcomed) showWelcome();
+  if (Store.recovered) toast("Your list was restored from the phone's safety copy.", 3500);
+  // Posters that failed to download earlier (no signal) are fetched quietly.
+  setTimeout(() => fetchMissingPosters(() => { if (!UI.stack.length) render(); }), 1500);
+  window.addEventListener("online", () => fetchMissingPosters(() => { if (!UI.stack.length) render(); }));
+  if (!IS_ANDROID && "serviceWorker" in navigator && location.protocol === "https:") {
+    let reloaded = false;
+    navigator.serviceWorker.addEventListener("controllerchange", () => { if (!reloaded && navigator.serviceWorker.controller) { reloaded = true; if (!UI.stack.length) location.reload(); } });
+    navigator.serviceWorker.register("sw.js").catch(() => { });
+  }
+  window.__wvReady = true;
+}
+window.__onThemeChange = setTheme;
+start().catch(e => { document.body.innerHTML = `<p style="padding:40px 20px">WatchVault couldn't open its storage: ${esc(e.message)}</p>`; });

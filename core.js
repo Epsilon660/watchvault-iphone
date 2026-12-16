@@ -1,0 +1,414 @@
+/* WatchVault core: storage, lookups (TMDB, AniList), posters, backups. No UI here. */
+"use strict";
+
+const APP_VERSION = "1.0";
+const DB_NAME = "watchvault";
+const DB_VERSION = 1;
+const IS_ANDROID = typeof window !== "undefined" && !!window.AndroidBridge;
+const IS_STANDALONE = typeof window !== "undefined" && (window.navigator.standalone === true || !!(window.matchMedia && matchMedia("(display-mode: standalone)").matches));
+
+const STATUSES = [
+  { id: "watching", label: "Watching" },
+  { id: "completed", label: "Completed" },
+  { id: "plan", label: "Plan to Watch" },
+  { id: "dropped", label: "Dropped" },
+];
+const KINDS = [
+  { id: "movie", label: "Movies", one: "Movie" },
+  { id: "show", label: "Shows", one: "Show" },
+  { id: "anime", label: "Anime", one: "Anime" },
+];
+const DEFAULT_CATEGORIES = [
+  { id: "story", name: "Story" },
+  { id: "characters", name: "Characters" },
+  { id: "acting", name: "Acting / voice acting" },
+  { id: "visuals", name: "Visuals / animation" },
+  { id: "soundtrack", name: "Soundtrack" },
+  { id: "rewatch", name: "Rewatch value" },
+];
+const POSTER_WIDTH = 240;       // stored poster width in px (about 15 to 30 KB each)
+const TMDB_IMG = "https://image.tmdb.org/t/p/w342";
+const TMDB_API = "https://api.themoviedb.org/3";
+const ANILIST_API = "https://graphql.anilist.co";
+
+/* ---------------- IndexedDB ---------------- */
+let _db = null;
+function openDB() {
+  if (_db) return Promise.resolve(_db);
+  return new Promise((res, rej) => {
+    const r = indexedDB.open(DB_NAME, DB_VERSION);
+    r.onupgradeneeded = () => {
+      const db = r.result;
+      if (!db.objectStoreNames.contains("items")) db.createObjectStore("items", { keyPath: "id" });
+      if (!db.objectStoreNames.contains("posters")) db.createObjectStore("posters");
+      if (!db.objectStoreNames.contains("meta")) db.createObjectStore("meta");
+    };
+    r.onsuccess = () => { _db = r.result; res(_db); };
+    r.onerror = () => rej(r.error);
+  });
+}
+function tx(store, mode, fn) {
+  return openDB().then(db => new Promise((res, rej) => {
+    const t = db.transaction(store, mode);
+    const s = t.objectStore(store);
+    let out;
+    Promise.resolve(fn(s)).then(v => { out = v; });
+    t.oncomplete = () => res(out);
+    t.onerror = () => rej(t.error);
+    t.onabort = () => rej(t.error || new Error("aborted"));
+  }));
+}
+function reqP(r) { return new Promise((res, rej) => { r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); }); }
+
+const Store = {
+  items: [],
+  settings: null,
+  async load() {
+    if (navigator.storage && navigator.storage.persist) { try { await navigator.storage.persist(); } catch (e) { } }
+    this.items = await tx("items", "readonly", s => reqP(s.getAll()));
+    this.settings = Object.assign(defaultSettings(), (await tx("meta", "readonly", s => reqP(s.get("settings")))) || {});
+    if (!this.items.length && IS_ANDROID) await this.recoverFromAndroidMirror();
+    return this;
+  },
+  get(id) { return this.items.find(i => i.id === id); },
+  async put(item) {
+    item.updatedAt = Date.now();
+    await tx("items", "readwrite", s => s.put(item));
+    const i = this.items.findIndex(x => x.id === item.id);
+    if (i >= 0) this.items[i] = item; else this.items.push(item);
+    this.mirror();
+    return item;
+  },
+  async remove(id) {
+    await tx("items", "readwrite", s => s.delete(id));
+    await tx("posters", "readwrite", s => s.delete(id));
+    this.items = this.items.filter(i => i.id !== id);
+    Posters.forget(id);
+    this.mirror();
+  },
+  async saveSettings() {
+    await tx("meta", "readwrite", s => s.put(this.settings, "settings"));
+    this.mirror();
+  },
+  /* Android: also keep a plain copy of the list (no posters) in the app's private files, as a safety net. */
+  _mirrorTimer: null,
+  mirror() {
+    if (!IS_ANDROID) return;
+    clearTimeout(this._mirrorTimer);
+    this._mirrorTimer = setTimeout(() => {
+      try { window.AndroidBridge.writeText("library.json", JSON.stringify({ items: this.items, settings: this.settings })); } catch (e) { }
+    }, 800);
+  },
+  async recoverFromAndroidMirror() {
+    try {
+      const t = window.AndroidBridge.readText("library.json");
+      if (!t) return;
+      const d = JSON.parse(t);
+      if (!Array.isArray(d.items) || !d.items.length) return;
+      await tx("items", "readwrite", s => { d.items.forEach(i => s.put(i)); });
+      if (d.settings) { this.settings = Object.assign(defaultSettings(), d.settings); await tx("meta", "readwrite", s => s.put(this.settings, "settings")); }
+      this.items = d.items;
+      this.recovered = true;
+    } catch (e) { }
+  },
+};
+
+function defaultSettings() {
+  return {
+    tmdbKey: "",
+    categories: DEFAULT_CATEGORIES.map(c => Object.assign({}, c)),
+    sort: "updated",
+    welcomed: false,
+    tipsSeen: {},      // first-visit tips already shown, by screen
+    tipsOff: false,    // "Don't show tips again"
+    lastBackup: 0,
+  };
+}
+
+/* ---------------- Items ---------------- */
+function newItem(fields) {
+  const now = Date.now();
+  return Object.assign({
+    id: "manual-" + now.toString(36) + Math.random().toString(36).slice(2, 6),
+    kind: "movie", source: "manual", sourceId: null,
+    title: "", altTitle: "", year: "", overview: "", genres: [], format: "",
+    runtime: 0, totalEpisodes: 0, seasons: [],
+    status: "plan",
+    progress: { season: 1, episode: 0 },   // shows: last watched episode in that season; anime: episodes watched
+    review: { overall: null, cats: {}, why: "", notes: "" },
+    startedAt: "", finishedAt: "", rewatches: 0, favorite: false,
+    posterUrl: "", hasPoster: false,
+    addedAt: now, updatedAt: now,
+  }, fields);
+}
+
+/* Episodes watched and total, for progress bars. */
+function episodeCount(item) {
+  if (item.kind === "movie") return { watched: item.status === "completed" ? 1 : 0, total: 1 };
+  if (item.kind !== "show" || !showSeasons(item).length) {
+    return { watched: item.progress.episode || 0, total: item.totalEpisodes || 0 };
+  }
+  const seasons = showSeasons(item);
+  let watched = 0, total = 0;
+  for (const s of seasons) {
+    total += s.eps;
+    if (s.n < item.progress.season) watched += s.eps;
+    else if (s.n === item.progress.season) watched += Math.min(item.progress.episode || 0, s.eps);
+  }
+  return { watched, total };
+}
+
+/* Move a show or anime one episode forward. Returns "done" when the last episode is reached. */
+function showSeasons(item) { return (item.seasons || []).filter(s => s.n > 0 && s.eps > 0).sort((a, b) => a.n - b.n); }
+function nextEpisode(item) {
+  const seasons = item.kind === "show" ? showSeasons(item) : [];
+  if (!seasons.length) {
+    item.progress.episode = (item.progress.episode || 0) + 1;
+    if (item.totalEpisodes && item.progress.episode >= item.totalEpisodes) { item.progress.episode = item.totalEpisodes; return "done"; }
+    return "";
+  }
+  let cur = seasons.find(s => s.n === item.progress.season);
+  if (!cur) { cur = seasons[0]; item.progress.season = cur.n; item.progress.episode = 0; }
+  if ((item.progress.episode || 0) >= cur.eps) {
+    const next = seasons.find(s => s.n > cur.n);
+    if (!next) return "done";
+    cur = next; item.progress.season = next.n; item.progress.episode = 1;
+  } else item.progress.episode = (item.progress.episode || 0) + 1;
+  return cur === seasons[seasons.length - 1] && item.progress.episode >= cur.eps ? "done" : "";
+}
+function prevEpisode(item) {
+  const seasons = item.kind === "show" ? showSeasons(item) : [];
+  if (!seasons.length || item.progress.episode > 0) { item.progress.episode = Math.max(0, (item.progress.episode || 0) - 1); return; }
+  const before = seasons.filter(s => s.n < item.progress.season);
+  if (before.length) { const p = before[before.length - 1]; item.progress.season = p.n; item.progress.episode = p.eps - 1; }
+}
+/* Mark everything watched (used when a title is set to Completed). */
+function finishProgress(item) {
+  const seasons = item.kind === "show" ? showSeasons(item) : [];
+  if (seasons.length) { const l = seasons[seasons.length - 1]; item.progress.season = l.n; item.progress.episode = l.eps; }
+  else if (item.totalEpisodes) item.progress.episode = item.totalEpisodes;
+}
+
+function categoryAverage(item, categories) {
+  const vals = categories.map(c => item.review.cats[c.id]).filter(v => typeof v === "number");
+  if (!vals.length) return null;
+  return Math.round(vals.reduce((a, b) => a + b, 0) / vals.length * 2) / 2;
+}
+
+function sortItems(list, how) {
+  const t = s => (s.title || "").toLowerCase().replace(/^(the|a|an) /, "");
+  const by = {
+    updated: (a, b) => b.updatedAt - a.updatedAt,
+    added: (a, b) => b.addedAt - a.addedAt,
+    title: (a, b) => t(a).localeCompare(t(b)),
+    score: (a, b) => (b.review.overall ?? -1) - (a.review.overall ?? -1) || t(a).localeCompare(t(b)),
+    year: (a, b) => (String(b.year) || "").localeCompare(String(a.year) || ""),
+  }[how] || ((a, b) => b.updatedAt - a.updatedAt);
+  return list.slice().sort(by);
+}
+
+/* ---------------- TMDB (movies and shows) ---------------- */
+function tmdbHeaders(key) {
+  return key.startsWith("eyJ") ? { Authorization: "Bearer " + key, Accept: "application/json" } : { Accept: "application/json" };
+}
+function tmdbUrl(path, params, key) {
+  const u = new URL(TMDB_API + path);
+  for (const [k, v] of Object.entries(params || {})) u.searchParams.set(k, v);
+  if (!key.startsWith("eyJ")) u.searchParams.set("api_key", key);
+  return u.toString();
+}
+async function tmdbGet(path, params) {
+  const key = (Store.settings.tmdbKey || "").trim();
+  if (!key) throw new Error("NOKEY");
+  let r;
+  try { r = await fetchWithTimeout(tmdbUrl(path, params, key), { headers: tmdbHeaders(key) }, 12000); }
+  catch (e) { throw new Error("OFFLINE"); }
+  if (r.status === 401) throw new Error("BADKEY");
+  if (!r.ok) throw new Error("TMDB error " + r.status);
+  return r.json();
+}
+async function tmdbTestKey(key) {
+  const r = await fetchWithTimeout(tmdbUrl("/configuration", {}, key.trim()), { headers: tmdbHeaders(key.trim()) }, 12000);
+  return r.ok;
+}
+async function tmdbSearch(kind, q) {
+  const type = kind === "movie" ? "movie" : "tv";
+  const d = await tmdbGet("/search/" + type, { query: q, include_adult: "false", language: "en-US", page: "1" });
+  return (d.results || []).slice(0, 20).map(r => ({
+    source: "tmdb", sourceId: r.id, kind,
+    title: r.title || r.name || "", altTitle: (r.original_title || r.original_name) !== (r.title || r.name) ? (r.original_title || r.original_name || "") : "",
+    year: (r.release_date || r.first_air_date || "").slice(0, 4),
+    overview: r.overview || "",
+    thumb: r.poster_path ? "https://image.tmdb.org/t/p/w92" + r.poster_path : "",
+    posterUrl: r.poster_path ? TMDB_IMG + r.poster_path : "",
+  }));
+}
+async function tmdbDetails(kind, id) {
+  if (kind === "movie") {
+    const d = await tmdbGet("/movie/" + id, { language: "en-US" });
+    return { genres: (d.genres || []).map(g => g.name), runtime: d.runtime || 0, overview: d.overview || "" };
+  }
+  const d = await tmdbGet("/tv/" + id, { language: "en-US" });
+  return {
+    genres: (d.genres || []).map(g => g.name), overview: d.overview || "",
+    runtime: (d.episode_run_time && d.episode_run_time[0]) || 0,
+    totalEpisodes: d.number_of_episodes || 0,
+    seasons: (d.seasons || []).map(s => ({ n: s.season_number, eps: s.episode_count || 0 })).filter(s => s.n > 0 && s.eps > 0),
+    airing: d.status || "",
+  };
+}
+
+/* ---------------- AniList (anime, no key) ---------------- */
+const ANILIST_QUERY = `query ($q: String) { Page(perPage: 20) { media(search: $q, type: ANIME, isAdult: false, sort: SEARCH_MATCH) {
+  id title { romaji english } format episodes duration seasonYear startDate { year } genres status
+  coverImage { medium large } description(asHtml: false) } } }`;
+const ANIME_FORMATS = { TV: "TV series", TV_SHORT: "TV short", MOVIE: "Movie", SPECIAL: "Special", OVA: "OVA", ONA: "ONA", MUSIC: "Music" };
+async function anilistSearch(q) {
+  let r;
+  try {
+    r = await fetchWithTimeout(ANILIST_API, {
+      method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify({ query: ANILIST_QUERY, variables: { q } }),
+    }, 12000);
+  } catch (e) { throw new Error("OFFLINE"); }
+  if (!r.ok) throw new Error("AniList error " + r.status);
+  const d = await r.json();
+  return ((d.data && d.data.Page && d.data.Page.media) || []).map(m => ({
+    source: "anilist", sourceId: m.id, kind: "anime",
+    title: m.title.english || m.title.romaji || "",
+    altTitle: m.title.english && m.title.romaji && m.title.english !== m.title.romaji ? m.title.romaji : "",
+    year: String(m.seasonYear || (m.startDate && m.startDate.year) || ""),
+    overview: cleanText(m.description || ""),
+    format: ANIME_FORMATS[m.format] || m.format || "",
+    totalEpisodes: m.episodes || 0, runtime: m.duration || 0,
+    genres: m.genres || [],
+    thumb: (m.coverImage && m.coverImage.medium) || "",
+    posterUrl: (m.coverImage && (m.coverImage.large || m.coverImage.medium)) || "",
+  }));
+}
+function cleanText(s) {
+  return s.replace(/<br\s*\/?>/gi, "\n").replace(/<[^>]+>/g, "").replace(/&amp;/g, "&").replace(/&quot;/g, '"').replace(/&#039;/g, "'").replace(/\n{3,}/g, "\n\n").trim();
+}
+
+function fetchWithTimeout(url, opts, ms) {
+  const ctl = new AbortController();
+  const t = setTimeout(() => ctl.abort(), ms);
+  return fetch(url, Object.assign({}, opts, { signal: ctl.signal })).finally(() => clearTimeout(t));
+}
+
+/* ---------------- Posters: downloaded once, shrunk, kept on the phone ---------------- */
+const Posters = {
+  urls: new Map(),
+  async save(id, url) {
+    if (!url) return false;
+    try {
+      const r = await fetchWithTimeout(url, { mode: "cors" }, 15000);
+      if (!r.ok) return false;
+      const small = await shrinkImage(await r.blob());
+      await tx("posters", "readwrite", s => s.put(small, id));
+      this.forget(id);
+      return true;
+    } catch (e) { return false; }
+  },
+  async putBlob(id, blob) { await tx("posters", "readwrite", s => s.put(blob, id)); this.forget(id); },
+  async blob(id) { return tx("posters", "readonly", s => reqP(s.get(id))); },
+  async url(id) {
+    if (this.urls.has(id)) return this.urls.get(id);
+    const b = await this.blob(id);
+    if (!b) return "";
+    const u = URL.createObjectURL(b);
+    this.urls.set(id, u);
+    return u;
+  },
+  forget(id) { const u = this.urls.get(id); if (u) { URL.revokeObjectURL(u); this.urls.delete(id); } },
+  async totalBytes() {
+    const all = await tx("posters", "readonly", s => reqP(s.getAll()));
+    return all.reduce((a, b) => a + (b ? b.size : 0), 0);
+  },
+};
+async function shrinkImage(blob) {
+  try {
+    const img = await loadImage(blob);
+    const w = Math.min(POSTER_WIDTH, img.width), h = Math.round(img.height * w / img.width);
+    const c = document.createElement("canvas");
+    c.width = w; c.height = h;
+    c.getContext("2d").drawImage(img, 0, 0, w, h);
+    const out = await new Promise(res => c.toBlob(res, "image/jpeg", 0.8));
+    return out && out.size < blob.size ? out : blob;
+  } catch (e) { return blob; }
+}
+function loadImage(blob) {
+  return new Promise((res, rej) => {
+    const u = URL.createObjectURL(blob);
+    const i = new Image();
+    i.onload = () => { URL.revokeObjectURL(u); res(i); };
+    i.onerror = () => { URL.revokeObjectURL(u); rej(new Error("bad image")); };
+    i.src = u;
+  });
+}
+/* Retry posters that couldn't download when the title was added (no signal at the time). */
+async function fetchMissingPosters(onDone) {
+  if (!navigator.onLine) return 0;
+  let n = 0;
+  for (const it of Store.items) {
+    if (it.hasPoster || !it.posterUrl) continue;
+    if (await Posters.save(it.id, it.posterUrl)) { it.hasPoster = true; await Store.put(it); n++; if (onDone) onDone(it); }
+  }
+  return n;
+}
+
+/* ---------------- Backup and restore (one .json file, works across iPhone and Android) ---------------- */
+function blobToDataURL(b) {
+  return new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(r.result); r.onerror = () => rej(r.error); r.readAsDataURL(b); });
+}
+async function dataURLToBlob(u) { return (await fetch(u)).blob(); }
+
+async function makeBackup(withPosters) {
+  const posters = {};
+  if (withPosters) {
+    for (const it of Store.items) {
+      if (!it.hasPoster) continue;
+      const b = await Posters.blob(it.id);
+      if (b) posters[it.id] = await blobToDataURL(b);
+    }
+  }
+  const settings = Object.assign({}, Store.settings);
+  delete settings.tmdbKey;   // the key stays on this phone; paste it again after restoring elsewhere
+  return JSON.stringify({ app: "WatchVault", format: 1, version: APP_VERSION, exportedAt: new Date().toISOString(), settings, items: Store.items, posters });
+}
+function backupName() {
+  const d = new Date();
+  const p = n => String(n).padStart(2, "0");
+  return `WatchVault backup ${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}.json`;
+}
+function parseBackup(text) {
+  let d;
+  try { d = JSON.parse(text); } catch (e) { throw new Error("That file isn't a WatchVault backup."); }
+  if (!d || d.app !== "WatchVault" || !Array.isArray(d.items)) throw new Error("That file isn't a WatchVault backup.");
+  for (const it of d.items) if (!it || typeof it.id !== "string" || !it.kind) throw new Error("The backup's data is damaged.");
+  return d;
+}
+/* Replaces the whole library with the backup's. */
+async function restoreBackup(d) {
+  const key = Store.settings.tmdbKey;
+  const items = d.items.map(it => newItem(Object.assign({}, it, { hasPoster: !!(d.posters && d.posters[it.id]) || false })));
+  const posterBlobs = {};
+  for (const [id, u] of Object.entries(d.posters || {})) { try { posterBlobs[id] = await dataURLToBlob(u); } catch (e) { } }
+  const db = await openDB();
+  await new Promise((res, rej) => {
+    const t = db.transaction(["items", "posters", "meta"], "readwrite");
+    t.objectStore("items").clear();
+    t.objectStore("posters").clear();
+    for (const it of items) { it.hasPoster = !!posterBlobs[it.id]; t.objectStore("items").put(it); }
+    for (const [id, b] of Object.entries(posterBlobs)) t.objectStore("posters").put(b, id);
+    const settings = Object.assign(defaultSettings(), d.settings || {}, { tmdbKey: key, welcomed: true });
+    t.objectStore("meta").put(settings, "settings");
+    t.oncomplete = res; t.onerror = () => rej(t.error); t.onabort = () => rej(t.error);
+  });
+  for (const id of Array.from(Posters.urls.keys())) Posters.forget(id);
+  await Store.load();
+  Store.mirror();
+  return { items: items.length, posters: Object.keys(posterBlobs).length };
+}
+
+if (typeof module !== "undefined") module.exports = { episodeCount, nextEpisode, prevEpisode, finishProgress, newItem, categoryAverage, sortItems, parseBackup };
