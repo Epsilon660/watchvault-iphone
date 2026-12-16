@@ -52,7 +52,7 @@ function render() {
     `<button class="chip ${UI.status === s.id ? "on" : ""}" data-status="${s.id}">${s.label}<small>${counts[s.id]}</small></button>`).join("");
   const q = UI.filter.trim().toLowerCase();
   let list = mine.filter(i => (UI.status === "all" || i.status === UI.status) &&
-    (!q || (i.title + " " + i.altTitle + " " + (i.series || "") + " " + (i.genres || []).join(" ")).toLowerCase().includes(q)));
+    (!q || (i.title + " " + i.altTitle + " " + (i.series || "") + " " + (i.genres || []).join(" ")).toLowerCase().includes(q) || localMatch(q, [i.title, i.altTitle, i.series])));
   list = sortItems(list, Store.settings.sort);
   const main = $("#main");
   if (!list.length) {
@@ -166,19 +166,30 @@ function confirmSheet(title, text, yes, danger) {
 }
 
 /* ---------------- Adding titles ---------------- */
-function openAdd() {
-  const kind = UI.tab;
-  const k = kindOf(kind);
-  const needsKey = kind !== "anime" && !Store.settings.tmdbKey;
-  const w = pushLayer(`<div class="pagebar"><button class="back" data-back>${ICON.back}Back</button><h2>Add ${k.one.toLowerCase()}</h2></div>
+/* target (optional): { series, kind, after } when adding straight into a series from its page. */
+function openAdd(target) {
+  if (target && target.type) target = null;      // called as a click handler
+  let kind = (target && target.kind) || UI.tab;
+  const w = pushLayer(`<div class="pagebar"><button class="back" data-back>${ICON.back}Back</button><h2></h2></div>
     <div class="wrap">
-      <input id="q" type="search" placeholder="${kind === "anime" ? "Search AniList" : "Search TMDB"}" autocomplete="off" autocorrect="off" enterkeyhint="search">
-      ${needsKey ? `<p class="note warn">Searching movies and shows needs your free TMDB key. Add it under Me, TMDB key. You can still add a title by hand below.</p>` : ""}
+      ${target ? `<div class="chips" id="ak" style="padding-top:0"></div>` : ""}
+      <input id="q" type="search" autocomplete="off" autocorrect="off" enterkeyhint="search">
+      <p class="note warn" id="nokey" hidden>Searching movies and shows needs your free TMDB key. Add it under Me, TMDB key. You can still add a title by hand below.</p>
       <div class="results" id="results"></div>
       <button class="btn wide" id="manual">Add by hand instead</button>
-    </div>`, "page");
+    </div>`, "page", () => { if (target && target.after) target.after(); });
   w.querySelector("[data-back]").onclick = () => popLayer();
   const input = w.querySelector("#q");
+  const setKind = k => {
+    kind = k;
+    w.querySelector(".pagebar h2").textContent = target ? `Add to ${target.series}` : `Add ${kindOf(kind).one.toLowerCase()}`;
+    input.placeholder = (kind === "anime" ? "Search AniList" : "Search TMDB") + (target ? ` for ${kindOf(kind).label.toLowerCase()}` : "");
+    w.querySelector("#nokey").hidden = !(kind !== "anime" && !Store.settings.tmdbKey);
+    if (target) {
+      w.querySelector("#ak").innerHTML = KINDS.map(x => `<button class="chip ${x.id === kind ? "on" : ""}" data-k="${x.id}">${x.label}</button>`).join("");
+      w.querySelectorAll("#ak .chip").forEach(b => b.onclick = () => { setKind(b.dataset.k); run(); });
+    }
+  };
   let timer = null, seq = 0;
   const run = async () => {
     const q = input.value.trim();
@@ -187,16 +198,18 @@ function openAdd() {
     const my = ++seq;
     box.innerHTML = '<div class="spin"></div>';
     try {
-      const res = kind === "anime" ? await anilistSearch(q) : await tmdbSearch(kind, q);
+      const raw = kind === "anime" ? anilistSearch : (x => tmdbSearch(kind, x));
+      const { results: res, fuzzy } = await smartSearch(kind, q, raw);
       if (my !== seq) return;
       if (!res.length) { box.innerHTML = '<p class="note">No matches. Try another spelling, or add it by hand.</p>'; return; }
-      box.innerHTML = res.map((r, n) => {
+      box.innerHTML = (fuzzy ? `<p class="note" id="fuzzy">No exact match for "${esc(q)}". Closest titles:</p>` : "") + res.map((r, n) => {
         const have = Store.get(idFor(r));
         const meta = [r.year, r.format, r.altTitle].filter(Boolean).join(" · ");
+        const haveTxt = !have ? "" : target && have.series === target.series ? "In this series" : `In your ${kindOf(have.kind).label} · ${statusLabel(have.status)}${have.series ? " · " + have.series : ""}`;
         return `<button class="res" data-n="${n}"><span class="th" style="${r.thumb ? `background-image:url('${esc(r.thumb)}')` : ""}"></span>
-          <span class="info"><b>${esc(r.title)}</b><span class="meta">${esc(meta)}</span>${have ? `<span class="have">In your ${esc(kindOf(have.kind).label)} · ${esc(statusLabel(have.status))}</span>` : ""}</span></button>`;
+          <span class="info"><b>${esc(r.title)}</b><span class="meta">${esc(meta)}</span>${have ? `<span class="have">${esc(haveTxt)}</span>` : ""}</span></button>`;
       }).join("");
-      box.querySelectorAll(".res").forEach(b => b.onclick = () => pickResult(res[+b.dataset.n]));
+      box.querySelectorAll(".res").forEach(b => b.onclick = () => pickResult(res[+b.dataset.n], target, run));
     } catch (e) {
       if (my !== seq) return;
       const m = e.message === "OFFLINE" ? "No connection. Searching needs signal; your list works offline." :
@@ -205,16 +218,25 @@ function openAdd() {
       box.innerHTML = `<p class="note warn">${esc(m)}</p>`;
     }
   };
+  setKind(kind);
   input.oninput = () => { clearTimeout(timer); timer = setTimeout(run, 450); };
   input.onkeydown = e => { if (e.key === "Enter") { clearTimeout(timer); input.blur(); run(); } };
-  w.querySelector("#manual").onclick = () => openManual(kind, input.value.trim());
+  w.querySelector("#manual").onclick = () => openManual(kind, input.value.trim(), target);
   if (!Store.settings.tipsOff && !(Store.settings.tipsSeen || {}).add) maybeTip("add");
   else setTimeout(() => input.focus(), 250);
 }
 function idFor(r) { return r.source === "tmdb" ? `tmdb-${r.kind === "movie" ? "movie" : "tv"}-${r.sourceId}` : `anilist-${r.sourceId}`; }
 
-async function pickResult(r) {
+async function pickResult(r, target, rerun) {
   const existing = Store.get(idFor(r));
+  if (existing && target) {
+    if (existing.series === target.series) { toast(`Already in ${target.series}`); return; }
+    const from = existing.series ? ` It moves out of ${existing.series}.` : "";
+    if (!(await confirmSheet(`Add to ${target.series}?`, `${existing.title} is already in your list. It keeps its list, episodes and review.${from}`, "Add to series"))) return;
+    existing.series = target.series; await Store.put(existing);
+    toast(`Added to ${target.series}`); rerun && rerun();
+    return;
+  }
   if (existing) { popLayer(); openDetail(existing.id); return; }
   const status = await chooseSheet(`Add "${r.title}" as`, STATUSES, null);
   if (!status) return;
@@ -222,15 +244,21 @@ async function pickResult(r) {
     id: idFor(r), kind: r.kind, source: r.source, sourceId: r.sourceId,
     title: r.title, altTitle: r.altTitle, year: r.year, overview: r.overview, format: r.format || "",
     genres: r.genres || [], totalEpisodes: r.totalEpisodes || 0, runtime: r.runtime || 0, related: r.related || [],
-    posterUrl: r.posterUrl, status,
+    posterUrl: r.posterUrl, status, series: target ? target.series : "",
   });
   if (status === "watching" || status === "completed") item.startedAt = today();
   if (status === "completed") { item.finishedAt = today(); finishProgress(item); }
   await Store.put(item);
-  popLayer();
-  UI.status = "all";
-  render();
-  openDetail(item.id);
+  if (target) {
+    // Stay on the search so several seasons can go in one after another.
+    toast(`Added ${item.title} to ${target.series}`);
+    rerun && rerun();
+  } else {
+    popLayer();
+    UI.status = "all";
+    render();
+    openDetail(item.id);
+  }
   // Details (genres, seasons) and the poster arrive in the background.
   if (r.source === "tmdb") {
     try {
@@ -241,11 +269,11 @@ async function pickResult(r) {
     } catch (e) { }
   }
   if (await Posters.save(item.id, item.posterUrl)) { item.hasPoster = true; await Store.put(item); render(); refreshDetail(item.id); }
-  await suggestSeries(item);
+  if (!target) await suggestSeries(item);
 }
 function today() { const d = new Date(); return new Date(d - d.getTimezoneOffset() * 60000).toISOString().slice(0, 10); }
 
-function openManual(kind, title) {
+function openManual(kind, title, target) {
   const w = pushLayer(`<div class="pagebar"><button class="back" data-back>${ICON.back}Back</button><h2>Add by hand</h2></div>
     <div class="wrap box">
       <label class="label">Title</label><input id="m-title" value="${esc(title || "")}">
@@ -260,7 +288,7 @@ function openManual(kind, title) {
     if (!t) { toast("Give it a title."); return; }
     const status = await chooseSheet(`Add "${t}" as`, STATUSES, null);
     if (!status) return;
-    const item = newItem({ kind, title: t, year: w.querySelector("#m-year").value.trim(), status,
+    const item = newItem({ kind, title: t, year: w.querySelector("#m-year").value.trim(), status, series: target ? target.series : "",
       totalEpisodes: kind !== "movie" ? (parseInt(w.querySelector("#m-eps").value, 10) || 0) : 0 });
     if (status === "completed") { item.finishedAt = today(); finishProgress(item); }
     const f = w.querySelector("#m-poster").files[0];
@@ -268,7 +296,7 @@ function openManual(kind, title) {
     await Store.put(item);
     popLayer(); popLayer();
     render();
-    openDetail(item.id);
+    if (target) toast(`Added ${t} to ${target.series}`); else openDetail(item.id);
   };
 }
 
@@ -526,6 +554,7 @@ function openSeries(name) {
           <span class="info"><b>${esc(i.title)}</b><span class="meta">${esc(st)}</span><br><span class="meta">${esc(statusLabel(i.status) + prog)}</span></span>
           ${i.review.overall != null ? `<span class="sc">${fmtScore(i.review.overall)}</span>` : ""}</button>`;
       }).join("")}</div>
+      <button class="btn primary wide" id="addNew">Search and add new titles</button>
       <button class="btn wide" id="addTo">Add titles from my list</button>
       ${reviewBlockHtml(info, Store.settings.categories, avgs, "My review of the whole series")}
       <p class="note">${starts.length ? `Your titles: first started ${esc(starts[0])}${ends.length ? `, last finished ${esc(ends[ends.length - 1])}` : ""}. ` : ""}Titles in a series share one card in each tab. Open a title and use the \u2022\u2022\u2022 button to take it out.</p>`;
@@ -535,6 +564,11 @@ function openSeries(name) {
     lazyPosters(w.querySelector("#series"));
     w.querySelectorAll(".member").forEach(b => b.onclick = () => { openDetail(b.dataset.id); const top = UI.stack[UI.stack.length - 1]; const prev = top.onClose; top.onClose = () => { prev && prev(); if (Store.items.some(i => i.series === cur)) draw(); else popLayer(); }; });
     w.querySelector("#addTo").onclick = () => pickForSeries(cur, draw);
+    w.querySelector("#addNew").onclick = () => {
+      const counts = {}; ms.forEach(i => counts[i.kind] = (counts[i.kind] || 0) + 1);
+      const k = Object.keys(counts).sort((a, b) => counts[b] - counts[a])[0] || UI.tab;
+      openAdd({ series: cur, kind: k, after: () => { if (Store.items.some(i => i.series === cur)) draw(); } });
+    };
   };
   UI.stack[UI.stack.length - 1].redraw = draw;
   w.querySelector("[data-more]").onclick = async () => {
@@ -573,7 +607,7 @@ function pickForSeries(name, after) {
     <div id="pl" style="margin-top:8px"></div><button class="btn primary wide" id="pAdd" disabled>Add</button>`, "sheet");
   const draw = () => {
     const q = w.querySelector("#pf").value.trim().toLowerCase();
-    const list = sortItems(Store.items.filter(i => i.series !== name && (!q || (i.title + " " + i.altTitle).toLowerCase().includes(q))), "title").slice(0, 80);
+    const list = sortItems(Store.items.filter(i => i.series !== name && (!q || localMatch(q, [i.title, i.altTitle, i.series]))), "title").slice(0, 80);
     w.querySelector("#pl").innerHTML = list.length ? list.map(i => `<button class="pick ${chosen.has(i.id) ? "on" : ""}" data-id="${esc(i.id)}"><span class="ck">\u2713</span>
       <span>${esc(i.title)}<br><small>${esc([kindOf(i.kind).one, i.year, i.series ? "in " + i.series : ""].filter(Boolean).join(" \u00b7 "))}</small></span></button>`).join("") : '<p class="note">Nothing else to add.</p>';
     w.querySelectorAll(".pick").forEach(b => b.onclick = () => { chosen.has(b.dataset.id) ? chosen.delete(b.dataset.id) : chosen.add(b.dataset.id); draw(); });
@@ -610,6 +644,117 @@ async function suggestSeries(item) {
   for (const o of loose) { o.series = s.name; await Store.put(o); }
   toast(`Grouped as ${s.name}`);
   refreshDetail(item.id);
+}
+
+/* ---------------- Hold a card: quick menu, or drag it onto another card to group them ---------------- */
+function cardKey(c) { return c.dataset.series ? { series: c.dataset.series } : { id: c.dataset.id }; }
+async function quickMenu(c) {
+  const k = cardKey(c);
+  if (k.series) {
+    const name = k.series;
+    const a = await chooseSheet(name, [{ id: "open", label: "Open series" }, { id: "addnew", label: "Search and add new titles" },
+      { id: "addmine", label: "Add titles from my list" }, { id: "rename", label: "Rename series" }, { id: "ungroup", label: "Ungroup" }], null);
+    if (a === "open") openSeries(name);
+    else if (a === "addnew") openAdd({ series: name, kind: UI.tab === "settings" ? "anime" : UI.tab, after: render });
+    else if (a === "addmine") pickForSeries(name, render);
+    else if (a === "rename") { const nn = await askText("Rename series", name, "Save"); if (nn && nn !== name) { await renameSeries(name, nn); render(); } }
+    else if (a === "ungroup" && await confirmSheet("Ungroup this series?", "Every title stays in your list; they just show as separate cards again.", "Ungroup", true)) {
+      for (const i of seriesMembers(Store.items, name)) { i.series = ""; await Store.put(i); }
+      delete (Store.settings.seriesInfo || {})[name]; await Store.saveSettings(); render();
+    }
+    return;
+  }
+  const i = Store.get(k.id); if (!i) return;
+  const opts = [{ id: "open", label: "Open" }].concat(STATUSES.map(s => ({ id: "st:" + s.id, label: s.label })),
+    [{ id: "series", label: i.series ? "Move to another series" : "Add to a series" }],
+    i.series ? [{ id: "unseries", label: `Take out of ${i.series}` }] : [], [{ id: "delete", label: "Remove from WatchVault" }]);
+  const a = await chooseSheet(i.title, opts, "st:" + i.status);
+  if (!a) return;
+  if (a === "open") openDetail(i.id);
+  else if (a.startsWith("st:")) {
+    const st = a.slice(3); if (st === i.status) return;
+    i.status = st;
+    if ((st === "watching" || st === "completed") && !i.startedAt) i.startedAt = today();
+    if (st === "completed") { if (!i.finishedAt) i.finishedAt = today(); finishProgress(i); }
+    await Store.put(i); render(); toast(`${i.title}: ${statusLabel(st)}`);
+  } else if (a === "series") { const name = await chooseSeries(i); if (name) { i.series = name; await Store.put(i); render(); toast(`In series ${name}`); } }
+  else if (a === "unseries") { i.series = ""; await Store.put(i); render(); }
+  else if (a === "delete" && await confirmSheet("Remove this title?", `${i.title}, your score and notes will be deleted from this phone.`, "Remove", true)) { await Store.remove(i.id); render(); toast("Removed"); }
+}
+/* Drop card `from` onto card `to`. A series target takes the dragged title (or every title of a dragged series);
+   a title dropped on a title makes a new series. */
+async function dropOnCard(from, to) {
+  const f = cardKey(from), t = cardKey(to);
+  const fromItems = f.series ? seriesMembers(Store.items, f.series) : [Store.get(f.id)].filter(Boolean);
+  if (!fromItems.length || (f.series && f.series === t.series) || (f.id && f.id === t.id)) return;
+  let name, text;
+  if (t.series) {
+    name = t.series;
+    text = f.series ? `Move all ${fromItems.length} titles of ${f.series} into ${name}? ${f.series}'s own review goes away.` : `Add ${fromItems[0].title} to ${name}?`;
+  } else if (f.series) {
+    const ti = Store.get(t.id); if (!ti) return;
+    name = f.series; fromItems.length = 0; fromItems.push(ti);
+    text = `Add ${ti.title} to ${name}?`;
+  } else {
+    const a = Store.get(f.id), b = Store.get(t.id); if (!a || !b) return;
+    name = await askText(`Group ${a.title} and ${b.title} as a series`, commonSeriesName(a, b), "Create series");
+    if (!name) return;
+    fromItems.length = 0; fromItems.push(a, b);
+  }
+  if (text && !(await confirmSheet("Group into a series?", text, "Group them"))) return;
+  for (const i of fromItems) { i.series = name; await Store.put(i); }
+  if (f.series && t.series && f.series !== t.series) { delete (Store.settings.seriesInfo || {})[f.series]; await Store.saveSettings(); }
+  render(); toast(`Grouped in ${name}`);
+}
+function wireCardGestures(main) {
+  let st = null;
+  const HOLD = 450;
+  const cancel = () => { if (!st) return; clearTimeout(st.timer); if (st.ghost) st.ghost.remove(); if (st.over) st.over.classList.remove("droptarget"); st.card.classList.remove("held"); st = null; };
+  const targetAt = (x, y) => { const el = document.elementFromPoint(x, y); const c = el && el.closest("#main .card"); return c && c !== st.card ? c : null; };
+  main.addEventListener("pointerdown", e => {
+    const c = e.target.closest(".card"); if (!c || e.button > 0) return;
+    cancel();
+    st = { card: c, x: e.clientX, y: e.clientY, held: false, dragging: false, ghost: null, over: null, id: e.pointerId };
+    st.timer = setTimeout(() => {
+      if (!st) return;
+      st.held = true; c.classList.add("held");
+      try { navigator.vibrate && navigator.vibrate(15); } catch (er) { }
+    }, HOLD);
+  });
+  const move = (x, y) => {
+    if (!st) return;
+    const dx = x - st.x, dy = y - st.y;
+    if (!st.held) { if (Math.hypot(dx, dy) > 10) cancel(); return; }
+    if (!st.dragging && Math.hypot(dx, dy) > 12) {
+      st.dragging = true;
+      const r = st.card.getBoundingClientRect();
+      st.ghost = st.card.cloneNode(true); st.ghost.classList.add("ghost");
+      Object.assign(st.ghost.style, { width: r.width + "px", left: r.left + "px", top: r.top + "px" });
+      document.body.appendChild(st.ghost);
+    }
+    if (st.dragging) {
+      st.ghost.style.transform = `translate(${dx}px, ${dy}px) scale(1.05)`;
+      const over = targetAt(x, y);
+      if (over !== st.over) { if (st.over) st.over.classList.remove("droptarget"); st.over = over; if (over) over.classList.add("droptarget"); }
+    }
+  };
+  const finish = () => {
+    if (!st) return;
+    if (st.held) main._suppressClick = Date.now();
+    const over = st.dragging ? st.over : null, held = st.held, dragging = st.dragging, card = st.card;
+    cancel();
+    if (over) dropOnCard(card, over);
+    else if (held && !dragging) quickMenu(card);
+  };
+  // Pointer events for mouse and most phones; touch events keep the drag going if the browser
+  // takes the pointer for scrolling (Android WebView can).
+  main.addEventListener("pointermove", e => { if (st && e.pointerId === st.id && e.pointerType !== "touch") move(e.clientX, e.clientY); });
+  main.addEventListener("pointerup", e => { if (st && e.pointerId === st.id && e.pointerType !== "touch") finish(); });
+  main.addEventListener("pointercancel", e => { if (st && !st.held) cancel(); });
+  main.addEventListener("touchmove", e => { if (!st) return; if (st.held) e.preventDefault(); const t = e.touches[0]; if (t) move(t.clientX, t.clientY); }, { passive: false });
+  main.addEventListener("touchend", e => { if (st) { if (st.held) e.preventDefault(); finish(); } }, { passive: false });
+  main.addEventListener("touchcancel", () => cancel());
+  main.addEventListener("contextmenu", e => { if (e.target.closest(".card")) e.preventDefault(); });
 }
 
 async function moreMenu(id) {
@@ -681,7 +826,8 @@ async function renderMe() {
   main.innerHTML = installBanner() + `
     <div class="section" style="margin-top:0"><button class="btn primary wide" style="margin-top:0" id="tasteBtn">My taste: what I like, from my reviews</button>
       <button class="btn wide" id="guideBtn">How to use WatchVault</button>
-      <button class="btn wide" id="tipsBtn">Show the screen tips again</button></div>
+      <button class="btn wide" id="tipsBtn">Show the screen tips again</button>
+      <button class="btn wide" id="newsBtn">What's new in ${esc(APP_VERSION)}</button></div>
     <div class="section"><h4>Your numbers</h4></div>
     <div class="stats">
       ${KINDS.map(k => `<div class="stat"><b>${items.filter(i => i.kind === k.id).length}</b><span>${k.label}</span></div>`).join("")}
@@ -732,6 +878,7 @@ async function renderMe() {
 
   $("#guideBtn").onclick = openGuide;
   $("#tasteBtn").onclick = openTaste;
+  $("#newsBtn").onclick = () => showWhatsNew(null);
   $("#tipsBtn").onclick = async () => { s.tipsSeen = {}; s.tipsOff = false; await Store.saveSettings(); toast("Tips will show again on each screen."); maybeTip("settings"); };
   $("#saveKey").onclick = async () => {
     const k = $("#key").value.trim();
@@ -842,8 +989,34 @@ function showWelcome() {
     <p>Posters download once when you add a title and stay on your phone, so your whole list works offline.</p>
     <p><b style="color:var(--text)">Anime</b> search works right away. <b style="color:var(--text)">Movies and shows</b> need a free TMDB key, which you paste once under Me. The steps are there.</p>
     ${IS_ANDROID || IS_STANDALONE ? "" : INSTALL_STEPS}
-    <button class="btn primary wide" id="go">Get started</button></div>`, "page", async () => { Store.settings.welcomed = true; await Store.saveSettings(); });
+    <button class="btn primary wide" id="go">Get started</button></div>`, "page", async () => { Store.settings.welcomed = true; Store.settings.seenVersion = APP_VERSION; await Store.saveSettings(); });
   w.querySelector("#go").onclick = () => { popLayer(); maybeTip(UI.tab); };
+}
+
+/* ---------------- What's new (shown once after an update) ---------------- */
+const CHANGES = [
+  { v: "1.3", items: [
+    "<b>Search forgives typos and short names.</b> \"Legend of galatic\", \"Galactic heros\", LoGH, AoT, JJK, TCW and the like now find the right title. When there's no exact match you see the closest titles.",
+    "<b>Add new titles straight into a series.</b> On a series page, <b>Search and add new titles</b> searches AniList or TMDB (switch between movies, shows and anime at the top) and drops each pick right into the series. Add several in a row.",
+    "The search boxes for your own list forgive small typos too.",
+    "<b>My taste</b>: the type, decade, format and genre bars now use a title's series score when the title has no score of its own, and say \"not scored yet\" instead of showing an empty bar.",
+    "<b>Hold a poster</b> for a quick menu: open, change its list, add to a series, take out of a series or remove. Hold a series card to search and add titles, rename or ungroup it.",
+    "<b>Drag a poster onto another</b> (hold, then move) to group them into a series. Drop it on a series card to add it there.",
+    "This <b>What's new</b> note shows once after each update. See it again under Me." ] },
+  { v: "1.2.1", items: ["Series count in My taste: top rated, most rewatched, favorites and hours."] },
+  { v: "1.2", items: ["Series pages with their own review, favorite, dates and rewatches.", "My taste: what you like, worked out from your reviews."] },
+];
+function verNum(v) { return String(v || "0").split(".").map(n => parseInt(n, 10) || 0).reduce((a, n, k) => a + n * Math.pow(1000, 2 - k), 0); }
+function showWhatsNew(since) {
+  const list = CHANGES.filter(c => since == null ? c.v === CHANGES[0].v : verNum(c.v) > verNum(since)).slice(0, 3);
+  const show = list.length ? list : CHANGES.slice(0, 1);
+  const w = pushLayer(`<div class="tip whatsnew"><h3>What's new in WatchVault ${esc(show[0].v)}</h3>
+    ${show.map((c, k) => `${k ? `<h4>${esc(c.v)}</h4>` : ""}<ul>${c.items.map(x => `<li>${x}</li>`).join("")}</ul>`).join("")}
+    <button class="btn primary wide" data-a="ok">Got it</button></div>`, "sheet", async () => {
+    Store.settings.seenVersion = APP_VERSION; await Store.saveSettings();
+  });
+  UI.stack[UI.stack.length - 1].tip = true;
+  w.querySelector('[data-a="ok"]').onclick = () => popLayer();
 }
 
 /* ---------------- iPhone install banner (red) ---------------- */
@@ -863,16 +1036,18 @@ const TIPS = {
     "<b>+</b> searches TMDB and adds a movie. You pick Watching, Completed, Plan to Watch or Dropped.",
     "The chips at the top filter by that list. The arrows button at the top right sorts by score, title, year and more.",
     "The search box filters what you already have, by title or genre.",
-    "Tap a poster to rate it and write why you liked it." ] },
+    "Tap a poster to rate it and write why you liked it. Hold it for a quick menu, or hold and drag it onto another to make a series." ] },
   show: { title: "Shows", items: [
     "<b>+</b> searches TMDB and adds a show with its seasons and episode counts.",
     "Shows you're watching show the last episode you saw (like S2 E5) and a progress bar on the poster.",
     "Open a show to see every episode, season by season. Tap an episode to tick it, or use <b>Watched S2 E6</b> for the next one and <b>Mark all watched</b> for the lot.",
-    "A card with a number in gold is a <b>series</b>: several titles grouped together. Tap it to see them all." ] },
+    "A card with a number in gold is a <b>series</b>: several titles grouped together. Tap it to see them all.",
+    "<b>Hold</b> any poster for a quick menu. Hold and <b>drag</b> it onto another poster to group them into a series." ] },
   anime: { title: "Anime", items: [
     "<b>+</b> searches AniList. No key needed.",
     "Each anime season, movie or OVA is its own entry, the way AniList lists them. When you add one that's related to something you have, WatchVault offers to group them into one <b>series</b> card (like all of Overlord).",
     "Tick episodes on the title's page, and rate it the same way as movies and shows.",
+    "Hold a poster for a quick menu. Hold and drag it onto another poster (or a series card) to group them.",
     "Something from TMDB that's really anime (or the other way round)? Open it, tap the \u2022\u2022\u2022 button and Move to Anime." ] },
   settings: { title: "Me", items: [
     "Your numbers: titles in each tab, completed, episodes watched and your average score.",
@@ -895,9 +1070,9 @@ const TIPS = {
     "Every title in the series, in release order, with its list, episodes and your score. Tap one to open it.",
     "<b>My review of the whole series</b>: an overall score (or use the average of its titles), category scores, why you liked it and notes, separate from each title's own review.",
     "<b>Details</b>: favorite, start and finish dates and how many times you've rewatched the whole thing.",
-    "<b>Add titles from my list</b> puts more in. The \u2022\u2022\u2022 button renames or ungroups it." ] },
+    "<b>Search and add new titles</b> searches AniList or TMDB and puts each pick straight into the series. <b>Add titles from my list</b> adds ones you already have. The \u2022\u2022\u2022 button renames or ungroups it." ] },
   add: { title: "Adding a title", items: [
-    "Type a name. Results show as you type (this part needs signal).",
+    "Type a name. Results show as you type (this part needs signal). Typos and short names like LoGH or AoT still work; if nothing matches exactly you get the closest titles.",
     "Tap a result, then pick which list it goes in. Its poster downloads once and stays on your phone.",
     "Can't find it, or no signal? <b>Add by hand</b> takes a title, year and your own poster photo." ] },
 };
@@ -961,15 +1136,15 @@ function openTaste() {
       ${t.cats.length ? `<div class="section"><h4>Your category scores</h4><div class="box">${t.cats.map(c => bar(c.name, c.avg, 10, fmtScore(c.avg), `${c.n} rated${c.corr != null && c.n >= 3 ? `, ${c.corr >= 0.6 ? "strong" : c.corr >= 0.3 ? "some" : "little"} pull on your overall` : ""}`)).join("")}</div></div>` : ""}
       ${t.scoredCount ? `<div class="section"><h4>How you score</h4><div class="box"><div class="dist">${t.dist.map((n, k) => `<div class="dc"><i style="height:${Math.round(n / maxD * 90)}px"></i><span>${k}</span><small>${n || ""}</small></div>`).join("")}</div>
         <p class="note">${t.scoredCount} scored titles. Each bar counts scores from that number up to just under the next.</p></div></div>` : ""}
-      ${kind === "all" && t.kinds.length > 1 ? `<div class="section"><h4>Movies, shows and anime</h4><div class="box">${t.kinds.map(k => bar(k.name, k.avg || 0, 10, k.avg == null ? "\u2013" : fmtScore(k.avg), titles(k.n))).join("")}</div></div>` : ""}
+      ${kind === "all" && t.kinds.length > 1 ? `<div class="section"><h4>Movies, shows and anime</h4><div class="box">${t.kinds.map(k => bar(k.name, k.avg || 0, 10, k.avg == null ? "not scored yet" : fmtScore(k.avg), titles(k.n))).join("")}</div></div>` : ""}
       <div class="section"><h4>What you watch most</h4><div class="box">${t.genresByCount.length ? t.genresByCount.map(g => bar(g.name, g.n, maxG, String(g.n), g.avg != null ? `avg ${fmtScore(g.avg)}` : "")).join("") : '<p class="note" style="margin:0">No genres yet.</p>'}</div></div>
-      ${t.decades.length > 1 ? `<div class="section"><h4>By decade</h4><div class="box">${t.decades.map(d => bar(d.name, d.avg || 0, 10, d.avg == null ? "\u2013" : fmtScore(d.avg), titles(d.n))).join("")}</div></div>` : ""}
-      ${t.formats.length > 1 ? `<div class="section"><h4>Anime by format</h4><div class="box">${t.formats.map(f => bar(f.name, f.avg || 0, 10, f.avg == null ? "\u2013" : fmtScore(f.avg), titles(f.n))).join("")}</div></div>` : ""}
+      ${t.decades.length > 1 ? `<div class="section"><h4>By decade</h4><div class="box">${t.decades.map(d => bar(d.name, d.avg || 0, 10, d.avg == null ? "not scored yet" : fmtScore(d.avg), titles(d.n))).join("")}</div></div>` : ""}
+      ${t.formats.length > 1 ? `<div class="section"><h4>Anime by format</h4><div class="box">${t.formats.map(f => bar(f.name, f.avg || 0, 10, f.avg == null ? "not scored yet" : fmtScore(f.avg), titles(f.n))).join("")}</div></div>` : ""}
       ${t.top.length ? `<div class="section"><h4>Your top rated</h4><div class="box">${t.top.map((i, k) => `<button class="rank" ${rankAttr(i)}><span>${k + 1}. ${esc(i.title)} <small>${esc(i.isSeries ? "series" : i.year || "")}</small></span><b>${fmtScore(i.review.overall)}</b></button>`).join("")}</div></div>` : ""}
       ${t.bottom.length ? `<div class="section"><h4>Least favorite</h4><div class="box">${t.bottom.map(i => `<button class="rank" ${rankAttr(i)}><span>${esc(i.title)} <small>${esc(i.isSeries ? "series" : i.year || "")}</small></span><b>${fmtScore(i.review.overall)}</b></button>`).join("")}</div></div>` : ""}
       ${t.rewatched.length ? `<div class="section"><h4>Most rewatched</h4><div class="box">${t.rewatched.map(i => `<button class="rank" ${rankAttr(i)}><span>${esc(i.title)}${i.isSeries ? " <small>series</small>" : ""}</span><b>${i.rewatches}\u00d7</b></button>`).join("")}</div></div>` : ""}
       <div class="section"><h4>Your lists</h4><div class="box">${bar("Completed", t.completed, t.total, String(t.completed))}${bar("Watching", t.watching, t.total, String(t.watching))}${bar("Plan to Watch", t.plan, t.total, String(t.plan))}${bar("Dropped", t.dropped, t.total, String(t.dropped))}</div></div>
-      <p class="note">Hours count runtimes TMDB and AniList give (movies you've completed, including rewatches, episodes ticked, and whole-series rewatches). Series scores, rewatches and favorites count alongside titles. Genres come from TMDB and AniList.</p>`;
+      <p class="note">Hours count runtimes TMDB and AniList give (movies you've completed, including rewatches, episodes ticked, and whole-series rewatches). Series scores, rewatches and favorites count alongside titles. In the genre, decade, type and format bars, a title you haven't scored uses its series' score. Genres come from TMDB and AniList.</p>`;
     box.querySelectorAll(".rank").forEach(b => b.onclick = () => b.dataset.series ? openSeries(b.dataset.series) : openDetail(b.dataset.id));
   };
   UI.stack[UI.stack.length - 1].redraw = draw;
@@ -992,6 +1167,7 @@ function openGuide() {
     <ul>
       <li>Go to the Movies, Shows or Anime tab and tap <b>+</b>. Search, tap a result, and choose a list: Watching, Completed, Plan to Watch or Dropped.</li>
       <li>The poster downloads once and is kept on your phone (about 20 KB each), so your list works with no signal.</li>
+      <li>Search forgives small typos and common short names (LoGH, AoT, JJK, TCW, LOTR). With no exact match it shows the closest titles.</li>
       <li>Not in the search? Tap <b>Add by hand</b> and use your own poster photo if you like.</li>
     </ul>
     <h4>3. Track episodes</h4>
@@ -1005,7 +1181,8 @@ function openGuide() {
       <li>Group titles that belong together, like every season of an anime, or a show and its movies. A series shows as one card with a gold number in each tab it has titles in, even when it has just one title so far. Tapping it opens the series page.</li>
       <li>The series page has <b>its own review</b> of the whole series (overall score, categories, why you liked it, notes) plus favorite, dates and times rewatched, separate from each title's review. <b>Use the average of its titles</b> fills the score from your title scores.</li>
       <li>When you add an anime related to one you have (AniList) or a movie from the same collection (TMDB), WatchVault offers to group them.</li>
-      <li>To group by hand, open a title, tap \u2022\u2022\u2022 then <b>Add to a series</b>. On a series page, <b>Add titles from my list</b> adds several at once, and \u2022\u2022\u2022 renames or ungroups it.</li>
+      <li>Fastest way: <b>hold a poster and drag it onto another</b> to group them; drop it on a series card to add it there. Holding a poster without moving opens a quick menu (list, series, remove).</li>
+      <li>To group by hand, open a title, tap \u2022\u2022\u2022 then <b>Add to a series</b>. On a series page, <b>Search and add new titles</b> searches AniList or TMDB and adds straight into the series (switch movies, shows or anime at the top), <b>Add titles from my list</b> adds several you already have, and \u2022\u2022\u2022 renames or ungroups it.</li>
     </ul>
     <h4>4. Review</h4>
     <ul>
@@ -1042,7 +1219,8 @@ async function start() {
     UI.tab = b.dataset.tab; UI.status = "all"; UI.filter = ""; $("#filter").value = ""; window.scrollTo(0, 0); render();
   });
   $("#chips").onclick = e => { const c = e.target.closest(".chip"); if (c) { UI.status = c.dataset.status; render(); } };
-  $("#main").onclick = e => { const c = e.target.closest(".card"); if (!c) return; if (c.dataset.series) openSeries(c.dataset.series); else openDetail(c.dataset.id); };
+  wireCardGestures($("#main"));
+  $("#main").onclick = e => { if (Date.now() - ($("#main")._suppressClick || 0) < 600) return; const c = e.target.closest(".card"); if (!c) return; if (c.dataset.series) openSeries(c.dataset.series); else openDetail(c.dataset.id); };
   $("#filter").oninput = e => { UI.filter = e.target.value; render(); };
   $("#addBtn").onclick = openAdd;
   $("#sortBtn").onclick = async () => {
@@ -1051,6 +1229,7 @@ async function start() {
   };
   render();
   if (!Store.settings.welcomed) showWelcome();
+  else if (Store.settings.seenVersion !== APP_VERSION) showWhatsNew(Store.settings.seenVersion || "1.2.1");
   if (Store.recovered) toast("Your list was restored from the phone's safety copy.", 3500);
   // Posters that failed to download earlier (no signal) are fetched quietly.
   setTimeout(() => fetchMissingPosters(() => { if (!UI.stack.length) render(); }), 1500);
