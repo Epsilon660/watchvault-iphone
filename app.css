@@ -222,3 +222,7 @@ a { color: var(--accent); }
 .card.held { opacity: .45; }
 .card.ghost { position: fixed; z-index: 50; pointer-events: none; opacity: .92; transition: none; filter: drop-shadow(0 10px 24px rgba(0,0,0,.6)); }
 .card.droptarget .poster { outline: 3px solid var(--accent); outline-offset: 2px; }
+.lsec { margin-top: 6px; }
+.lsec + .lsec { margin-top: 22px; }
+.lsec > h4 { margin: 0 0 10px; font-size: 13px; text-transform: uppercase; letter-spacing: .6px; color: var(--dim); }
+.lsec > h4 small { color: var(--accent); margin-left: 4px; font-size: 12px; }
