@@ -1,7 +1,7 @@
 /* WatchVault offline copy. Only caches named "watchvault-..." are ever touched: the other apps on
    epsilon660.github.io keep theirs. Posters are not cached here; they live in the app's own storage. */
 const PREFIX = "watchvault-";
-const CACHE = PREFIX + "202612161917";
+const CACHE = PREFIX + "202612161926";
 const FILES = ["./", "app.css", "app.js", "core.js", "icon-180.png", "icon-192.png", "icon-512.png", "index.html", "manifest.webmanifest", "tmdb-logo.svg", "vocab.js"];
 const FRESH = /\/(|index\.html|[a-z]+\.js|app\.css|manifest\.webmanifest)$/;   // app files: newest when online
 

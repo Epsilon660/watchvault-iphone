@@ -1085,6 +1085,7 @@ function showWelcome() {
 
 /* ---------------- What's new (shown once after an update) ---------------- */
 const CHANGES = [
+  { v: "1.4.1", items: ["Fixed: when adding several titles, the Cancel and Add bar no longer covers the list choice (Watching, Completed, Plan to Watch, Dropped)."] },
   { v: "1.4", items: [
     "<b>Anime search is sorted for you:</b> each show's seasons sit together in release order, and results come in sections: Series, Movies, and Specials, OVAs and more.",
     "<b>Add several at once:</b> tap <b>Select several</b>, or <b>Select all</b> on a show, pick what you want, then <b>Add</b>. Everything you pick goes in one list (Watching, Completed and so on).",

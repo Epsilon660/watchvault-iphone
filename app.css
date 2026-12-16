@@ -128,9 +128,9 @@ input[type=range]::-moz-range-thumb { width: 22px; height: 22px; border-radius: 
 @keyframes sp { to { transform: rotate(360deg); } }
 
 /* Sheet (small choices) */
-.scrim { position: absolute; inset: 0; background: rgba(0,0,0,.5); pointer-events: auto; animation: fade .15s; }
+.scrim { position: absolute; inset: 0; z-index: 9; background: rgba(0,0,0,.5); pointer-events: auto; animation: fade .15s; }
 @keyframes fade { from { opacity: 0; } }
-.sheet { position: absolute; left: 0; right: 0; bottom: 0; background: var(--panel); border-radius: 16px 16px 0 0; pointer-events: auto;
+.sheet { position: absolute; z-index: 10; left: 0; right: 0; bottom: 0; background: var(--panel); border-radius: 16px 16px 0 0; pointer-events: auto;
   padding: 10px 16px calc(var(--safe-bottom) + 16px); max-height: 85%; overflow-y: auto; animation: up .18s ease-out; }
 @keyframes up { from { transform: translateY(40px); opacity: .5; } }
 .sheet h3 { margin: 6px 0 12px; font-size: 18px; }
@@ -234,6 +234,6 @@ a { color: var(--accent); }
 .res .ck { display: none; width: 24px; height: 24px; border-radius: 50%; border: 2px solid var(--dim); flex: none; align-items: center; justify-content: center; font-size: 14px; color: transparent; }
 .results.selecting .res .ck { display: flex; }
 .res.on .ck { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
-.selbar { position: sticky; bottom: 0; display: flex; gap: 10px; padding: 10px 0 calc(10px + env(safe-area-inset-bottom)); background: var(--bg); z-index: 5; }
+.selbar { position: sticky; bottom: 0; display: flex; gap: 10px; padding: 10px 0 calc(10px + env(safe-area-inset-bottom)); background: var(--bg); z-index: 3; }
 .selbar[hidden] { display: none; }
 .selbar .btn { flex: 1; margin: 0; }
