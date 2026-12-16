@@ -1,7 +1,7 @@
 /* WatchVault core: storage, lookups (TMDB, AniList), posters, backups. No UI here. */
 "use strict";
 
-const APP_VERSION = "1.2.1";
+const APP_VERSION = "1.3";
 const DB_NAME = "watchvault";
 const DB_VERSION = 1;
 const IS_ANDROID = typeof window !== "undefined" && !!window.AndroidBridge;
@@ -329,8 +329,17 @@ async function renameSeries(from, to) {
 }
 /* A short series name from a title: "Overlord II" -> "Overlord", "Attack on Titan Season 3" -> "Attack on Titan". */
 function baseTitle(t) {
-  return String(t || "").replace(/\s*[:(\-].*$/, "").replace(/\s+(season|part|cour)\s*\d+.*$/i, "")
+  return String(t || "").replace(/\s*(:|\(|\s[-\u2013]\s).*$/, "").replace(/\s+(season|part|cour)\s*\d+.*$/i, "")
     .replace(/\s+(\d+(st|nd|rd|th)\s+season|[IVX]+|\d+)$/i, "").trim() || String(t || "");
+}
+/* A series name for two titles: the words they start with ("Made-up Drift" + "Made-up Drift 2"), else the older one's base title. */
+function commonSeriesName(a, b) {
+  const wa = String(a.title || "").split(/\s+/), wb = String(b.title || "").split(/\s+/);
+  let n = 0; while (n < wa.length && n < wb.length && wa[n].toLowerCase() === wb[n].toLowerCase()) n++;
+  const common = wa.slice(0, n).join(" ").replace(/[\s:,\-]+$/, "");
+  if (common.length >= 3 && !["the", "a", "an"].includes(common.toLowerCase())) return common;
+  const first = [a, b].sort((x, y) => String(x.year || "9999").localeCompare(String(y.year || "9999")))[0];
+  return baseTitle(first.title);
 }
 /* After adding a title: is something already in the list from the same series? Returns
    { name, others } (others = titles not yet in that series) or null. */
@@ -346,7 +355,7 @@ function seriesSuggestion(item, items) {
 
 /* ---------------- AniList (anime, no key) ---------------- */
 const ANILIST_QUERY = `query ($q: String) { Page(perPage: 20) { media(search: $q, type: ANIME, isAdult: false, sort: SEARCH_MATCH) {
-  id title { romaji english } format episodes duration seasonYear startDate { year } genres status
+  id title { romaji english } synonyms format episodes duration seasonYear startDate { year } genres status
   coverImage { medium large } description(asHtml: false)
   relations { edges { relationType node { id type } } } } } }`;
 const SERIES_LINKS = ["PREQUEL", "SEQUEL", "PARENT", "SIDE_STORY", "SPIN_OFF", "ALTERNATIVE", "SUMMARY"];
@@ -370,11 +379,145 @@ async function anilistSearch(q) {
     format: ANIME_FORMATS[m.format] || m.format || "",
     totalEpisodes: m.episodes || 0, runtime: m.duration || 0,
     genres: m.genres || [],
+    synonyms: (m.synonyms || []).slice(0, 12),
     related: ((m.relations && m.relations.edges) || []).filter(e => e.node && e.node.type === "ANIME" && SERIES_LINKS.includes(e.relationType)).map(e => e.node.id),
     thumb: (m.coverImage && m.coverImage.medium) || "",
     posterUrl: (m.coverImage && (m.coverImage.large || m.coverImage.medium)) || "",
   }));
 }
+/* ---------------- Forgiving search: typos and short names ---------------- */
+/* Short names people type, by tab. "all" applies everywhere. */
+const SEARCH_ALIASES = {
+  anime: { aot: "Attack on Titan", snk: "Attack on Titan", jjk: "Jujutsu Kaisen", mha: "My Hero Academia", bnha: "My Hero Academia",
+    fma: "Fullmetal Alchemist", fmab: "Fullmetal Alchemist: Brotherhood", hxh: "Hunter x Hunter", opm: "One Punch Man", kny: "Demon Slayer",
+    csm: "Chainsaw Man", sao: "Sword Art Online", dbz: "Dragon Ball Z", dbs: "Dragon Ball Super", db: "Dragon Ball", ttgl: "Gurren Lagann",
+    logh: "Legend of the Galactic Heroes", eva: "Neon Genesis Evangelion", nge: "Neon Genesis Evangelion", jojo: "JoJo's Bizarre Adventure",
+    rezero: "Re:Zero", tpn: "The Promised Neverland", op: "One Piece", bc: "Black Clover", sxf: "Spy x Family", mp100: "Mob Psycho 100",
+    cote: "Classroom of the Elite", tensura: "That Time I Got Reincarnated as a Slime", gits: "Ghost in the Shell", fmp: "Full Metal Panic",
+    gto: "Great Teacher Onizuka", yyh: "Yu Yu Hakusho", dn: "Death Note", cg: "Code Geass", kaguya: "Kaguya-sama: Love is War",
+    oregairu: "My Teen Romantic Comedy SNAFU", aobuta: "Rascal Does Not Dream of Bunny Girl Senpai", bsd: "Bungo Stray Dogs",
+    toradora: "Toradora", konosuba: "KonoSuba", danmachi: "Is It Wrong to Try to Pick Up Girls in a Dungeon", ngnl: "No Game No Life",
+    shield: "The Rising of the Shield Hero", slime: "That Time I Got Reincarnated as a Slime", frieren: "Frieren", aos: "Attack on Titan" },
+  show: { got: "Game of Thrones", hotd: "House of the Dragon", twd: "The Walking Dead", himym: "How I Met Your Mother", b99: "Brooklyn Nine-Nine",
+    tbbt: "The Big Bang Theory", iasip: "It's Always Sunny in Philadelphia", tcw: "Star Wars: The Clone Wars", swtcw: "Star Wars: The Clone Wars",
+    bb: "Breaking Bad", bcs: "Better Call Saul", st: "Stranger Things", tlou: "The Last of Us", rop: "The Lord of the Rings: The Rings of Power",
+    atla: "Avatar: The Last Airbender", lok: "The Legend of Korra", tng: "Star Trek: The Next Generation", ds9: "Star Trek: Deep Space Nine",
+    tos: "Star Trek", snl: "Saturday Night Live", gg: "Gilmore Girls", oitnb: "Orange Is the New Black", hoc: "House of Cards",
+    tbb: "Star Wars: The Bad Batch", aots: "Arcane", sg1: "Stargate SG-1", bsg: "Battlestar Galactica", tw: "The Wire",
+    logh: "Legend of the Galactic Heroes", aot: "Attack on Titan", jjk: "Jujutsu Kaisen" },
+  movie: { lotr: "The Lord of the Rings", fotr: "The Fellowship of the Ring", ttt: "The Two Towers", rotk: "The Return of the King",
+    hp: "Harry Potter", sw: "Star Wars", anh: "Star Wars: A New Hope", esb: "The Empire Strikes Back", rotj: "Return of the Jedi",
+    tpm: "The Phantom Menace", aotc: "Attack of the Clones", rots: "Revenge of the Sith", tfa: "The Force Awakens", tlj: "The Last Jedi",
+    tros: "The Rise of Skywalker", potc: "Pirates of the Caribbean", jp: "Jurassic Park", jw: "Jurassic World", mi: "Mission: Impossible",
+    gotg: "Guardians of the Galaxy", t2: "Terminator 2", lotr1: "The Fellowship of the Ring", hp1: "Harry Potter and the Philosopher's Stone",
+    ff: "Fast & Furious", bttf: "Back to the Future", tdk: "The Dark Knight", tdkr: "The Dark Knight Rises", mib: "Men in Black",
+    ih: "Inside Out", spiderverse: "Spider-Man: Into the Spider-Verse", nwh: "Spider-Man: No Way Home", ffh: "Spider-Man: Far From Home",
+    iw: "Avengers: Infinity War", eg: "Avengers: Endgame", aou: "Avengers: Age of Ultron", cacw: "Captain America: Civil War",
+    tws: "Captain America: The Winter Soldier", mcu: "Avengers", logh: "Legend of the Galactic Heroes" },
+};
+const STOPWORDS = new Set(["the", "a", "an", "of", "and", "in", "on", "to", "no", "wa", "ga", "x", "season", "part", "movie", "film", "series"]);
+function normText(s) {
+  return String(s || "").toLowerCase().normalize("NFKD").replace(/[̀-ͯ]/g, "").replace(/&/g, " and ").replace(/['’]/g, "").replace(/[^a-z0-9]+/g, " ").trim();
+}
+function lev(a, b) {
+  /* Edit distance where swapping two neighbouring letters counts as one typo. */
+  const d = Array.from({ length: a.length + 1 }, (_, i) => [i]);
+  for (let j = 1; j <= b.length; j++) d[0][j] = j;
+  for (let i = 1; i <= a.length; i++) for (let j = 1; j <= b.length; j++) {
+    const c = a[i - 1] === b[j - 1] ? 0 : 1;
+    d[i][j] = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + c);
+    if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) d[i][j] = Math.min(d[i][j], d[i - 2][j - 2] + 1);
+  }
+  return d[a.length][b.length];
+}
+/* How close one typed word is to one word of a title, 0 to 1. */
+function wordSim(q, t) {
+  if (q === t) return 1;
+  if (q.length >= 3 && t.startsWith(q)) return 0.92;           // "galac" -> "galactic"
+  if (t.length >= 4 && q.startsWith(t) && q.length - t.length <= 2) return 0.85;   // "heroes" typed as "heroess"
+  const m = Math.max(q.length, t.length);
+  if (m < 4) return 0;
+  const d = lev(q, t);
+  const sim = 1 - d / m;
+  return d <= (m >= 8 ? 2 : 1) ? Math.max(sim, 0.75) : sim >= 0.7 ? sim * 0.9 : 0;
+}
+function acronym(words) { return words.map(w => w[0]).join(""); }
+/* How well a typed query matches a title (and its other names), 0 to 1. */
+function matchScore(q, names) {
+  const qn = normText(q);
+  if (!qn) return 0;
+  const qw = qn.split(" ");
+  const qsig = qw.filter(w => !STOPWORDS.has(w));
+  const want = qsig.length ? qsig : qw;
+  let best = 0;
+  for (const name of names) {
+    const tn = normText(name);
+    if (!tn) continue;
+    if (tn === qn) return 1;
+    const tw = tn.split(" ");
+    let sc = want.reduce((a, w) => a + Math.max(0, ...tw.map(t => wordSim(w, t))), 0) / want.length;
+    // A short name typed as initials: "logh", "aot", "jjk".
+    if (qw.length === 1 && qn.length >= 2 && qn.length <= 6) {
+      const forms = [tw, tw.filter(w => !STOPWORDS.has(w)), tw.filter(w => !["the", "a", "an"].includes(w))];
+      if (forms.some(f => f.length > 1 && acronym(f) === qn)) sc = Math.max(sc, 0.95);
+    }
+    if (tn.includes(qn) && qn.length >= 3) sc = Math.max(sc, 0.9);
+    best = Math.max(best, sc);
+  }
+  return best;
+}
+function resultNames(r) { return [r.title, r.altTitle].concat(r.synonyms || []).filter(Boolean); }
+/* Extra searches to try when the typed text finds nothing good: the full name for a short name,
+   the query minus one word, each longer word alone, and the start of each long word. */
+function searchVariants(kind, q) {
+  const qn = normText(q);
+  const out = [];
+  const al = Object.assign({}, SEARCH_ALIASES[kind] || {});
+  const key = qn.replace(/ /g, "");
+  if (al[key]) out.push(al[key]);
+  const words = qn.split(" ").filter(Boolean);
+  const sig = words.filter(w => !STOPWORDS.has(w) && w.length >= 3);
+  if (words.length >= 2 && words.length <= 5) for (let i = 0; i < words.length; i++) {
+    if (STOPWORDS.has(words[i])) continue;
+    const rest = words.filter((_, j) => j !== i).filter(w => !STOPWORDS.has(w));
+    if (rest.length) out.push(rest.join(" "));
+  }
+  sig.slice().sort((a, b) => b.length - a.length).slice(0, 3).forEach(w => { if (w.length >= 4 && w !== qn) out.push(w); });
+  sig.filter(w => w.length >= 6).slice(0, 2).forEach(w => out.push(w.slice(0, 4)));
+  const seen = new Set([qn]);
+  return out.filter(v => { const n = normText(v); if (!n || seen.has(n)) return false; seen.add(n); return true; }).slice(0, 6);
+}
+/* Search that forgives typos and short names. raw(q) is anilistSearch or tmdbSearch for the tab.
+   Returns { results, fuzzy } where fuzzy is true when results came from the forgiving pass. */
+async function smartSearch(kind, q, raw) {
+  const first = await raw(q).catch(e => { if (e.message === "OFFLINE" || e.message === "NOKEY" || e.message === "BADKEY") throw e; return []; });
+  const scoreOf = r => matchScore(q, resultNames(r));
+  const goodFirst = first.length && Math.max(...first.slice(0, 5).map(scoreOf)) >= 0.8;
+  const variants = searchVariants(kind, q);
+  const aliasHit = (SEARCH_ALIASES[kind] || {})[normText(q).replace(/ /g, "")];
+  if (goodFirst && !aliasHit) return { results: first, fuzzy: false };
+  const extra = await Promise.all(variants.map(v => raw(v).catch(() => [])));
+  const byId = new Map();
+  const add = (r, bonus) => {
+    const id = r.source + ":" + r.sourceId;
+    const s = Math.max(scoreOf(r), aliasHit ? matchScore(aliasHit, resultNames(r)) : 0) + bonus;
+    const had = byId.get(id);
+    if (!had || had.s < s) byId.set(id, { r, s });
+  };
+  first.forEach((r, n) => add(r, 0.05 - n * 0.002));
+  extra.forEach((list, k) => list.forEach((r, n) => add(r, -n * 0.002 - k * 0.001)));
+  const ranked = Array.from(byId.values()).filter(x => x.s >= 0.6).sort((a, b) => b.s - a.s).map(x => x.r);
+  if (!ranked.length) return { results: first, fuzzy: false };
+  return { results: ranked.slice(0, 20), fuzzy: true };
+}
+/* The same forgiveness for filtering your own list. */
+function localMatch(q, names) {
+  const qn = normText(q);
+  if (!qn) return true;
+  if (normText(names.join(" ")).includes(qn)) return true;
+  return matchScore(q, names) >= 0.8;
+}
+
 function cleanText(s) {
   return s.replace(/<br\s*\/?>/gi, "\n").replace(/<[^>]+>/g, "").replace(/&amp;/g, "&").replace(/&quot;/g, '"').replace(/&#039;/g, "'").replace(/\n{3,}/g, "\n\n").trim();
 }
@@ -463,11 +606,14 @@ function computeInsights(items, categories, kind, seriesData) {
   const titleMinutes = i => i.kind === "movie" ? (i.status === "completed" ? i.runtime || 0 : 0) : episodeCount(i).watched * (i.runtime || 0);
   const asRow = x => ({ id: "series:" + x.name, series: x.name, title: x.name, year: "", isSeries: true, review: x.info.review || {}, rewatches: x.info.rewatches || 0, favorite: !!x.info.favorite });
   const scored = list.filter(i => i.review && i.review.overall != null);
+  // For the group bars (genre, decade, type, format) a title with no score of its own uses its series' score.
+  const groupScore = i => i.review && i.review.overall != null ? i.review.overall :
+    (i.series && seriesData && seriesData[i.series] && seriesData[i.series].review && seriesData[i.series].review.overall != null ? seriesData[i.series].review.overall : null);
   const by = (key, pick) => {
     const m = new Map();
     for (const i of list) for (const k of [].concat(key(i)).filter(Boolean)) {
       if (!m.has(k)) m.set(k, { name: k, n: 0, scores: [] });
-      const e = m.get(k); e.n++; if (i.review && i.review.overall != null) e.scores.push(i.review.overall);
+      const e = m.get(k); e.n++; const g = groupScore(i); if (g != null) e.scores.push(g);
     }
     return Array.from(m.values()).map(e => ({ name: e.name, n: e.n, rated: e.scores.length, avg: avgOf(e.scores) }));
   };
@@ -563,4 +709,4 @@ async function restoreBackup(d) {
   return { items: items.length, posters: Object.keys(posterBlobs).length };
 }
 
-if (typeof module !== "undefined") module.exports = { computeInsights, episodeCount, nextEpisode, nextUp, lastWatched, toggleEpisode, markSeason, markAllWatched, seasonList, migrateItem, seriesSuggestion, finishProgress, newItem, categoryAverage, sortItems, parseBackup };
+if (typeof module !== "undefined") module.exports = { computeInsights, episodeCount, nextEpisode, nextUp, lastWatched, toggleEpisode, markSeason, markAllWatched, seasonList, migrateItem, seriesSuggestion, finishProgress, newItem, categoryAverage, sortItems, parseBackup, smartSearch, matchScore, searchVariants, localMatch, normText, baseTitle, commonSeriesName };
