@@ -1,7 +1,7 @@
 /* WatchVault core: storage, lookups (TMDB, AniList), posters, backups. No UI here. */
 "use strict";
 
-const APP_VERSION = "1.4.2";
+const APP_VERSION = "1.5";
 const DB_NAME = "watchvault";
 const DB_VERSION = 1;
 const IS_ANDROID = typeof window !== "undefined" && !!window.AndroidBridge;
@@ -284,6 +284,7 @@ async function tmdbSearch(kind, q) {
     overview: r.overview || "",
     thumb: r.poster_path ? "https://image.tmdb.org/t/p/w92" + r.poster_path : "",
     posterUrl: r.poster_path ? TMDB_IMG + r.poster_path : "",
+    pop: r.popularity || 0, lang: r.original_language || "", animated: (r.genre_ids || []).includes(16),
   }));
 }
 async function tmdbDetails(kind, id) {
@@ -355,7 +356,7 @@ function seriesSuggestion(item, items) {
 
 /* ---------------- AniList (anime, no key) ---------------- */
 const ANILIST_QUERY = `query ($q: String) { Page(perPage: 20) { media(search: $q, type: ANIME, isAdult: false, sort: SEARCH_MATCH) {
-  id title { romaji english } synonyms format episodes duration seasonYear startDate { year } genres status
+  id title { romaji english } synonyms popularity format episodes duration seasonYear startDate { year } genres status
   coverImage { medium large } description(asHtml: false)
   relations { edges { relationType node { id type } } } } } }`;
 const SERIES_LINKS = ["PREQUEL", "SEQUEL", "PARENT", "SIDE_STORY", "SPIN_OFF", "ALTERNATIVE", "SUMMARY"];
@@ -380,6 +381,7 @@ async function anilistSearch(q) {
     totalEpisodes: m.episodes || 0, runtime: m.duration || 0,
     genres: m.genres || [],
     synonyms: (m.synonyms || []).slice(0, 12),
+    pop: m.popularity || 0,
     related: ((m.relations && m.relations.edges) || []).filter(e => e.node && e.node.type === "ANIME" && SERIES_LINKS.includes(e.relationType)).map(e => e.node.id),
     thumb: (m.coverImage && m.coverImage.medium) || "",
     posterUrl: (m.coverImage && (m.coverImage.large || m.coverImage.medium)) || "",
@@ -511,7 +513,7 @@ function correctQuery(q, libNames) {
 /* Search that forgives typos and short names. raw(q) is anilistSearch or tmdbSearch for the tab;
    libNames (optional) are titles and series names already in your list, used to fix typos.
    Returns { results, fuzzy } where fuzzy is true when results came from the forgiving pass. */
-async function smartSearch(kind, q, raw, libNames) {
+async function smartSearch(kind, q, raw, libNames, minScore = 0.6) {
   const safe = x => raw(x).catch(e => { if (e.message === "OFFLINE" || e.message === "NOKEY" || e.message === "BADKEY") throw e; return []; });
   const alias = (SEARCH_ALIASES[kind] || {})[normText(q).replace(/ /g, "")];
   const first = await safe(q);
@@ -526,7 +528,7 @@ async function smartSearch(kind, q, raw, libNames) {
     if (!had || had.s < sc) byId.set(id, { r, s: sc });
   });
   const done = () => {
-    const ranked = Array.from(byId.values()).filter(x => x.s >= 0.6).sort((a, b) => b.s - a.s).map(x => x.r);
+    const ranked = Array.from(byId.values()).filter(x => x.s >= minScore).sort((a, b) => b.s - a.s).map(x => x.r);
     return ranked.length ? { results: ranked.slice(0, 20), fuzzy: true } : null;
   };
   add(first, 0.01);
@@ -571,6 +573,101 @@ function groupResults(res, kind) {
     }).sort((a, b) => a.first - b.first);
     return { title: p.title, groups: list };
   }).filter(p => p.groups.length);
+}
+/* ---------------- Import a list (pasted notes) ---------------- */
+/* Reads pasted notes into entries: { line, query, kind (movie/show/anime or null), year, status (or null) }.
+   Understands bullets, numbering, checkboxes, headings like "Anime:" or "Watched", years like (2019),
+   tags like (movie) and marks like a tick, [x] or "- watched". */
+const KIND_WORDS = [[/\b(anime)\b/i, "anime"], [/\b(movies?|films?)\b/i, "movie"], [/\b(tv|shows?|series)\b/i, "show"]];
+const STATUS_WORDS = [[/\b(to watch|plan(ned)?( to watch)?|want(ed)? to watch|watch ?list|backlog|later)\b/i, "plan"],
+  [/\b(currently watching|watching|in progress|on ?going)\b/i, "watching"], [/\b(watched|completed?|finished|done|seen)\b/i, "completed"],
+  [/\b(dropped|gave up|quit)\b/i, "dropped"]];
+function wordKind(t) { for (const [re, k] of KIND_WORDS) if (re.test(t)) return k; return null; }
+function wordStatus(t) { for (const [re, st] of STATUS_WORDS) if (re.test(t)) return st; return null; }
+function parseImportList(text) {
+  const out = [], seen = new Map();
+  let kind = null, status = null;
+  for (const raw of String(text || "").split(/\r?\n/)) {
+    let t = raw.trim();
+    if (!t) continue;
+    let mark = null;
+    const lead = t.replace(/^[\s\-*•·]+/, "");
+    if (/^~~.*~~$/.test(t) || /^(\[[xX]\]|☑|✅|✔|✓|☒)/.test(lead)) mark = "completed";
+    t = t.replace(/^[\s\-*•·▪◦○●>#]+/, "").replace(/^(\[[ xX]?\]|☐|☑|✅|✔|✓|☒)\s*/, "").replace(/^\d{1,4}[.)]\s+/, "").replace(/^~~|~~$/g, "").replace(/^[.,;:]+/, "").trim();
+    if (/[✅✔✓☑]\s*$/.test(t)) { mark = "completed"; t = t.replace(/\s*[✅✔✓☑]+\s*$/, ""); }
+    // A line of dashes or similar ends any heading.
+    if (!/[a-z0-9]/i.test(t)) { kind = null; status = null; continue; }
+    // A heading: short line ending in ":" or dashes, or a bare word like "Anime" / "Watched" / "Movies to watch".
+    const bare = t.replace(/[:\s\-=_*]+$/, "");
+    const isHeading = ((/(:|-{3,}|={3,})\s*$/.test(t)) && bare.length <= 40 && (wordKind(bare) || wordStatus(bare) || /:\s*$/.test(t))) ||
+      (bare.split(/\s+/).length <= 4 && (wordKind(bare) || wordStatus(bare)) && normText(bare).replace(/\b(new|anime|movies?|films?|tv|shows?|series|to|watch|watched|watching|list|completed?|finished|done|seen|plan|planned|dropped|currently|my|the|i|want|backlog|later|ongoing|in|progress)\b/g, "").trim() === "");
+    if (isHeading) { kind = wordKind(bare) || kind; const st = wordStatus(bare); if (st || wordKind(bare)) status = st; continue; }
+    let k = kind, st = mark || status;
+    const original = t.replace(/[?\s.]+$/, "").replace(/\s+/g, " ");
+    // Notes in brackets: "(Irish show)", "(anime)", "(short film)". Their words can say what it is; the rest is dropped.
+    let year = "";
+    t = t.replace(/\s*[\[(]([^\])]*)[\])]?(.*)$/, (m, inside, after) => {
+      if (/^\s*(19|20)\d{2}\s*\??\s*$/.test(inside)) { year = inside.trim().replace("?", ""); return ""; }
+      const wk = wordKind(inside.replace(/\banimated\b/i, "anime")); if (wk) k = wk;
+      return "";
+    });
+    // Trailing marks: "- watched", "tv show", "movie", "anime", "?".
+    t = t.replace(/\s*(?:[-\u2013:|]\s*)(watched|completed|finished|done|seen|watching|dropped|plan to watch|to watch)\s*$/i, (m, w) => { st = wordStatus(w) || st; return ""; });
+    t = t.replace(/[?]+\s*$/, "").trim();
+    let tagged = false;
+    t = t.replace(/\s+(tv shows?|tv series|tv|shows?|series|movies?|films?|short film|short movie|animated( show| movie| series)?|anime)(\s+(western|war|animated))?\s*$/i, (m, w, x1, x2, x3, at, whole) => { if (/(\bthe|\ba|:)\s*$/i.test(whole.slice(0, at))) return m; k = /anim/i.test(w) && !/animated/i.test(w) ? "anime" : /animated/i.test(w) ? (k || null) : wordKind(w); tagged = true; return ""; });
+    t = t.replace(/\s+ep\s*\d+.*$/i, "");
+    // A bare year at the end ("The Batman 2022") may also be part of the title ("Blade Runner 2049"): keep both.
+    let full = tagged || original !== t ? original : "";
+    if (!year) t = t.replace(/\s+([-\u2013]\s*)?((19|20)\d{2})\s*$/, (m, dash, y) => { year = y; if (!dash && !full) full = t; return ""; });
+    t = t.replace(/\s+/g, " ").replace(/[\s,;.\-\u2013|]+$/, "").trim();
+    if (t.length < 2 && !/^\d+$/.test(t)) continue;
+    const key = normText(t) + "|" + (year || "");
+    if (seen.has(key)) { const prev = seen.get(key); if (st === "completed") prev.status = "completed"; if (!prev.kind && k) prev.kind = k; continue; }
+    const e = { line: raw.trim(), query: t, full: full && normText(full) !== normText(t) ? full : "", kind: k, year, status: st };
+    seen.set(key, e); out.push(e);
+  }
+  return out;
+}
+/* Best match for one imported entry among candidate results (any source). A matching year helps,
+   a different one hurts. Returns candidates sorted best first, each with .score. */
+function rankImport(entry, results) {
+  const q = entry.kind === "show" ? entry.query.replace(/\s*(season|s)\s*\d+.*$/i, "") : entry.query;
+  return results.map(r => {
+    let sc = matchScore(q, resultNames(r));
+    if (normText(r.title) === normText(q)) sc += 0.05;
+    if (entry.year && r.year) sc += r.year === entry.year ? 0.1 : (Math.abs(+r.year - +entry.year) <= 1 ? 0 : -0.15);
+    if (entry.full) { const f = matchScore(entry.full, resultNames(r)) + (normText(r.title) === normText(entry.full) ? 0.1 : 0); if (f > sc) sc = f; }
+    if (entry.kind && r.kind !== entry.kind) sc -= 0.3;
+    // Small nudges so the main entry wins a tie: the name is in its real title (not only a nickname),
+    // it's a TV series or movie rather than a special, and it came first.
+    if (matchScore(q, [r.title, r.altTitle].filter(Boolean)) >= 0.9) sc += 0.03;
+    if (!r.format || ["TV series", "Movie"].includes(r.format)) sc += 0.02;
+    // Better known titles win close calls ("Fargo" the show over an obscure namesake).
+    if (r.pop) sc += Math.min(0.05, Math.log10(1 + r.pop) / (r.source === "anilist" ? 120 : 60));
+    return Object.assign({}, r, { score: Math.round(sc * 1000) / 1000 });
+  }).sort((a, b) => b.score - a.score || String(a.year || "9999").localeCompare(String(b.year || "9999")));
+}
+/* Titles already in the list that belong together (AniList relations or a TMDB collection) but have no series yet.
+   Returns [{ name, ids }] for groups of two or more. */
+function relatedGroups(items) {
+  const loose = items.filter(i => !i.series);
+  const parent = new Map(loose.map(i => [i.id, i.id]));
+  const find = id => parent.get(id) === id ? id : (parent.set(id, find(parent.get(id))), parent.get(id));
+  const join = (a, b) => { a = find(a); b = find(b); if (a !== b) parent.set(b, a); };
+  const anilist = new Map(loose.filter(i => i.source === "anilist").map(i => [i.sourceId, i.id]));
+  const coll = new Map();
+  for (const i of loose) {
+    if (i.source === "anilist") (i.related || []).forEach(rid => { if (anilist.has(rid)) join(i.id, anilist.get(rid)); });
+    if (i.collection && i.collection.id) { if (coll.has(i.collection.id)) join(i.id, coll.get(i.collection.id)); else coll.set(i.collection.id, i.id); }
+  }
+  const groups = new Map();
+  for (const i of loose) { const r = find(i.id); if (!groups.has(r)) groups.set(r, []); groups.get(r).push(i); }
+  return Array.from(groups.values()).filter(g => g.length >= 2).map(g => {
+    g.sort((a, b) => String(a.year || "9999").localeCompare(String(b.year || "9999")));
+    const c = g.find(i => i.collection && i.collection.name);
+    return { name: c ? c.collection.name : baseTitle(g[0].title), ids: g.map(i => i.id) };
+  });
 }
 /* The same forgiveness for filtering your own list. */
 function localMatch(q, names) {
@@ -771,4 +868,4 @@ async function restoreBackup(d) {
   return { items: items.length, posters: Object.keys(posterBlobs).length };
 }
 
-if (typeof module !== "undefined") module.exports = { computeInsights, episodeCount, nextEpisode, nextUp, lastWatched, toggleEpisode, markSeason, markAllWatched, seasonList, migrateItem, seriesSuggestion, finishProgress, newItem, categoryAverage, sortItems, parseBackup, smartSearch, matchScore, searchVariants, localMatch, normText, baseTitle, commonSeriesName, correctQuery, groupResults };
+if (typeof module !== "undefined") module.exports = { computeInsights, episodeCount, nextEpisode, nextUp, lastWatched, toggleEpisode, markSeason, markAllWatched, seasonList, migrateItem, seriesSuggestion, finishProgress, newItem, categoryAverage, sortItems, parseBackup, smartSearch, matchScore, searchVariants, localMatch, normText, baseTitle, commonSeriesName, correctQuery, groupResults, parseImportList, rankImport, relatedGroups };

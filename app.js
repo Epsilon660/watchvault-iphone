@@ -916,6 +916,7 @@ async function renderMe() {
   main.innerHTML = installBanner() + `
     <div class="section" style="margin-top:0"><button class="btn primary wide" style="margin-top:0" id="tasteBtn">My taste: what I like, from my reviews</button>
       <button class="btn wide" id="guideBtn">How to use WatchVault</button>
+      <button class="btn wide" id="importBtn">Import a list from my notes</button>
       <button class="btn wide" id="tipsBtn">Show the screen tips again</button>
       <button class="btn wide" id="newsBtn">What's new in ${esc(APP_VERSION)}</button></div>
     <div class="section"><h4>Your numbers</h4></div>
@@ -967,6 +968,7 @@ async function renderMe() {
     </div></div>`;
 
   $("#guideBtn").onclick = openGuide;
+  $("#importBtn").onclick = openImport;
   $("#tasteBtn").onclick = openTaste;
   $("#newsBtn").onclick = () => showWhatsNew(null);
   $("#tipsBtn").onclick = async () => { s.tipsSeen = {}; s.tipsOff = false; await Store.saveSettings(); toast("Tips will show again on each screen."); maybeTip("settings"); };
@@ -1085,6 +1087,10 @@ function showWelcome() {
 
 /* ---------------- What's new (shown once after an update) ---------------- */
 const CHANGES = [
+  { v: "1.5", items: [
+    "<b>Import a list from your notes</b> (Me, Import a list from my notes): paste a list, one title per line, and WatchVault finds each one on AniList or TMDB. Headings like Anime: or Watched, ticks, [x] and years are understood.",
+    "Check the matches before anything is added: tap a line to pick another match, add it as typed or skip it. Then everything goes in at once, with posters downloading in the background.",
+    "Seasons and movies of the same show are offered as series automatically." ] },
   { v: "1.4.2", items: [
     "<b>Backup reminder:</b> if your list hasn't been backed up in 2 weeks, WatchVault asks once (then not again for a week) with a one-tap <b>Back up now</b>. A backup is the only way to move your list to a new phone" + (IS_ANDROID ? "." : ", or to get it back if the Home Screen icon is deleted (deleting the icon erases its list).") ] },
   { v: "1.4.1", items: ["Fixed: when adding several titles, the Cancel and Add bar no longer covers the list choice (Watching, Completed, Plan to Watch, Dropped)."] },
@@ -1125,6 +1131,157 @@ function showWhatsNew(since) {
   });
   UI.stack[UI.stack.length - 1].tip = true;
   w.querySelector('[data-a="ok"]').onclick = () => popLayer();
+}
+
+/* ---------------- Import a list from notes ---------------- */
+/* Spaces out searches so a long list stays inside AniList's and TMDB's limits. */
+function spaced(fn, gap) {
+  let next = 0;
+  return async (...a) => {
+    const wait = Math.max(0, next - Date.now()); next = Math.max(Date.now(), next) + gap;
+    if (wait) await new Promise(r => setTimeout(r, wait));
+    try { return await fn(...a); }
+    catch (e) {
+      if (/ 429$/.test(e.message)) { await new Promise(r => setTimeout(r, 61000)); next = Date.now() + gap; return fn(...a); }
+      throw e;
+    }
+  };
+}
+const KIND_OPTS = [{ id: "auto", label: "Work it out" }, { id: "movie", label: "Movies" }, { id: "show", label: "Shows" }, { id: "anime", label: "Anime" }];
+function openImport() {
+  let defKind = "auto", defStatus = "plan";
+  const w = pushLayer(`<div class="pagebar"><button class="back" data-back>${ICON.back}Back</button><h2>Import a list</h2></div>
+    <div class="wrap" id="imp"></div>`, "page", () => { stop = true; render(); });
+  w.querySelector("[data-back]").onclick = () => popLayer();
+  let stop = false;
+  const box = w.querySelector("#imp");
+  const step1 = text => {
+    box.innerHTML = `<p class="note" style="margin-top:0">Paste your list from Notes (or anywhere). One title per line. Headings like <b>Anime:</b>, <b>Movies</b> or <b>Watched</b> are understood, and so are ticks, [x], crossed-out lines, "- watched" and years like (2019).</p>
+      <textarea id="impText" rows="10" placeholder="Anime:\nFrieren\nVinland Saga \u2705\n\nMovies:\nDune Part Two (2024)"></textarea>
+      <label class="label">What's on the list</label><div class="chips" id="impKind" style="padding-top:0"></div>
+      <label class="label">Put titles in</label><div class="chips" id="impStatus" style="padding-top:0"></div>
+      <p class="note">Lines marked as watched go in Completed whatever you pick here.${!Store.settings.tmdbKey ? " <b>Movies and shows need your TMDB key</b> (Me, TMDB key); without it only anime can be matched." : ""}</p>
+      <button class="btn primary wide" id="impGo">Find matches</button>`;
+    const ta = box.querySelector("#impText"); ta.value = text || "";
+    const chips = () => {
+      box.querySelector("#impKind").innerHTML = KIND_OPTS.map(k => `<button class="chip ${k.id === defKind ? "on" : ""}" data-k="${k.id}">${k.label}</button>`).join("");
+      box.querySelector("#impStatus").innerHTML = STATUSES.map(x => `<button class="chip ${x.id === defStatus ? "on" : ""}" data-s="${x.id}">${x.label}</button>`).join("");
+      box.querySelectorAll("#impKind .chip").forEach(b => b.onclick = () => { defKind = b.dataset.k; chips(); });
+      box.querySelectorAll("#impStatus .chip").forEach(b => b.onclick = () => { defStatus = b.dataset.s; chips(); });
+    };
+    chips();
+    box.querySelector("#impGo").onclick = () => {
+      const entries = parseImportList(ta.value);
+      if (!entries.length) { toast("Paste at least one title."); return; }
+      step2(entries, ta.value);
+    };
+  };
+  const step2 = async (entries, text) => {
+    const hasKey = !!Store.settings.tmdbKey;
+    const ani = spaced(anilistSearch, 2100);
+    const tm = spaced((k, q) => tmdbSearch(k, q), 120);
+    const lib = Store.items.map(i => i.title).concat(seriesNames(Store.items));
+    const rows = entries.map(e => ({ e, cands: [], pick: -1, on: false, status: e.status || defStatus, state: "wait", kind: e.kind || (defKind === "auto" ? null : defKind) }));
+    box.innerHTML = `<p class="note" id="impProg" style="margin-top:0"></p><div id="impRows"></div>
+      <div class="selbar"><button class="btn" id="impBack">Edit list</button><button class="btn primary" id="impAdd" disabled>Add</button></div>`;
+    const prog = box.querySelector("#impProg"), list = box.querySelector("#impRows");
+    const label = r => r.pick >= 0 ? r.cands[r.pick] : null;
+    const rowHtml = (r, n) => {
+      const c = label(r), have = c && Store.get(idFor(c));
+      const kindTxt = c ? kindOf(c.kind).one + (c.format && c.kind === "anime" ? " \u00b7 " + c.format : "") : "";
+      const warn = r.state === "done" && (!c ? (r.pick === -2 ? "Adds as typed, no poster or details" : "No match found. Tap to add as typed or skip.") : c.score < 0.8 ? "Not sure this is right. Tap to check." : have ? "Already in your list" : "");
+      return `<div class="imp ${r.on ? "on" : ""} ${r.state}" data-n="${n}">
+        <button class="ck" data-ck="${n}" aria-label="Include">\u2713</button>
+        <button class="imain" data-row="${n}"><span class="th" style="${c && c.thumb ? `background-image:url('${esc(c.thumb)}')` : ""}"></span>
+          <span class="info"><small class="src">${esc(r.e.line)}</small>
+          ${r.state === "wait" ? `<span class="meta">Waiting\u2026</span>` : r.state === "busy" ? `<span class="meta">Searching\u2026</span>` :
+            c ? `<b>${esc(c.title)}</b><span class="meta">${esc([c.year, kindTxt].filter(Boolean).join(" \u00b7 "))}</span>` : `<b>${esc(r.e.query)}</b>`}
+          ${warn ? `<span class="iwarn">${esc(warn)}</span>` : ""}</span></button>
+        <button class="ist" data-st="${n}">${esc(statusLabel(r.status))}</button></div>`;
+    };
+    const drawRow = n => { const el = list.querySelector(`.imp[data-n="${n}"]`); if (el) { el.outerHTML = rowHtml(rows[n], n); wireRow(n); } };
+    const upd = () => {
+      const done = rows.filter(r => r.state === "done").length, on = rows.filter(r => r.on).length;
+      prog.textContent = done < rows.length && !stop ? `Matching ${done} of ${rows.length}\u2026 You can check and add what's done so far.` :
+        `${rows.length} lines read. ${rows.filter(r => r.state === "done" && label(r) && label(r).score >= 0.8).length} matched well; tap any line to change it.`;
+      const b = box.querySelector("#impAdd"); b.disabled = !on; b.textContent = on ? `Add ${on}` : "Add";
+    };
+    const wireRow = n => {
+      const el = list.querySelector(`.imp[data-n="${n}"]`); const r = rows[n];
+      el.querySelector("[data-ck]").onclick = () => { if (r.state !== "done") return; r.on = !r.on; if (r.on && r.pick === -1) r.pick = -2; drawRow(n); upd(); };
+      el.querySelector("[data-st]").onclick = async () => { const v = await chooseSheet(`List for ${r.e.query}`, STATUSES, r.status); if (v) { r.status = v; drawRow(n); } };
+      el.querySelector("[data-row]").onclick = async () => {
+        if (r.state !== "done") return;
+        const opts = r.cands.map((c, k) => ({ id: "c" + k, label: `${c.title} \u00b7 ${[c.year, kindOf(c.kind).one, c.format && c.kind === "anime" ? c.format : ""].filter(Boolean).join(" \u00b7 ")}${Store.get(idFor(c)) ? " (in your list)" : ""}` }));
+        opts.push({ id: "typed", label: `Add "${r.e.query}" as typed (no match)` }, { id: "skip", label: "Skip this line" });
+        const v = await chooseSheet(r.e.line, opts, r.pick >= 0 ? "c" + r.pick : r.pick === -2 && r.on ? "typed" : null);
+        if (!v) return;
+        if (v === "skip") { r.on = false; }
+        else if (v === "typed") { r.pick = -2; r.on = true; }
+        else { r.pick = +v.slice(1); r.on = true; }
+        drawRow(n); upd();
+      };
+    };
+    list.innerHTML = rows.map(rowHtml).join(""); rows.forEach((_, n) => wireRow(n)); upd();
+    box.querySelector("#impBack").onclick = () => { stop = true; step1(text); };
+    box.querySelector("#impAdd").onclick = () => addImported(rows.filter(r => r.on && r.state === "done"));
+    for (let n = 0; n < rows.length && !stop; n++) {
+      const r = rows[n];
+      r.state = "busy"; drawRow(n);
+      // Movies and shows first (TMDB is quick); AniList (slower, rate limited) only for anime, weak matches,
+      // or when TMDB's best hit is Japanese animation.
+      const look = async (k, q) => {
+        if (k !== "anime" && !hasKey) return [];
+        try { return (await smartSearch(k, q, k === "anime" ? ani : (x => tm(k, x)), lib, 0.3)).results.slice(0, 8); }
+        catch (e) { if (e.message === "OFFLINE") { stop = true; toast("No connection. Matching stopped; what's done so far can still be added."); } return []; }
+      };
+      const best = list => { const k = rankImport(r.e, list); return k[0] || null; };
+      let found = [];
+      if (r.kind) found = await look(r.kind, r.e.query);
+      else {
+        if (hasKey) { found = found.concat(await look("movie", r.e.query)); if (!stop) found = found.concat(await look("show", r.e.query)); }
+        const b = best(found);
+        if (!stop && (!b || b.score < 0.85 || (b.lang === "ja" && b.animated))) found = found.concat(await look("anime", r.e.query));
+      }
+      if (!stop && r.e.full) { const b = best(found); if (!b || b.score < 0.85) found = found.concat(await look(r.kind || (b ? b.kind : "movie"), r.e.full)); }
+      if (stop && !found.length) { r.state = "done"; drawRow(n); break; }
+      r.cands = rankImport(r.e, found).filter((c, k, a) => a.findIndex(x => idFor(x) === idFor(c)) === k).slice(0, 6);
+      r.state = "done";
+      if (r.cands.length) { r.pick = 0; r.on = r.cands[0].score >= 0.8 && !Store.get(idFor(r.cands[0])); }
+      drawRow(n); upd();
+    }
+    rows.filter(r => r.state !== "done").forEach(r => { r.state = "done"; });
+    list.innerHTML = rows.map(rowHtml).join(""); rows.forEach((_, n) => wireRow(n)); upd();
+  };
+  const addImported = async picked => {
+    const added = [];
+    let skipped = 0;
+    for (const r of picked) {
+      const c = r.pick >= 0 ? r.cands[r.pick] : null;
+      if (c) {
+        if (Store.get(idFor(c))) { skipped++; continue; }
+        const it = itemFromResult(c, r.status, ""); await Store.put(it); added.push([it, c]);
+      } else {
+        const it = newItem({ kind: r.kind || "movie", title: r.e.query, year: r.e.year, status: r.status });
+        if (r.status === "completed") { it.finishedAt = today(); finishProgress(it); }
+        await Store.put(it); added.push([it, null]);
+      }
+    }
+    stop = true;
+    const newIds = new Set(added.map(([it]) => it.id));
+    const groups = relatedGroups(Store.items).filter(g => g.ids.some(id => newIds.has(id)));
+    popLayer();
+    UI.status = "all"; render();
+    toast(`Added ${added.length} title${added.length === 1 ? "" : "s"}${skipped ? `, ${skipped} already in your list` : ""}. Posters download in the background.`, 4000);
+    if (groups.length && await confirmSheet(`Group ${groups.length} series?`,
+      `These have more than one season, movie or OVA in your list: ${groups.slice(0, 6).map(g => g.name).join(", ")}${groups.length > 6 ? " and more" : ""}. Group each into one series card?`, "Group them")) {
+      for (const g of groups) for (const id of g.ids) { const i = Store.get(id); i.series = g.name; await Store.put(i); }
+      render(); toast(`Made ${groups.length} series`);
+    }
+    for (const [it, c] of added) if (c) await fetchExtras(it, c);
+  };
+  step1("");
+  maybeTip("import");
 }
 
 /* ---------------- Backup reminder ---------------- */
@@ -1201,6 +1358,11 @@ const TIPS = {
     "<b>My review of the whole series</b>: an overall score (or use the average of its titles), category scores, why you liked it and notes, separate from each title's own review.",
     "<b>Details</b>: favorite, start and finish dates and how many times you've rewatched the whole thing.",
     "<b>Search and add new titles</b> searches AniList or TMDB and puts each pick straight into the series. <b>Add titles from my list</b> adds ones you already have. The \u2022\u2022\u2022 button renames or ungroups it." ] },
+  import: { title: "Importing a list", items: [
+    "Paste your list, one title per line. Headings (Anime:, Movies, Watched) and ticks or [x] are read for you.",
+    "<b>Find matches</b> looks up every line on AniList and TMDB. Long lists take a while (about 2 seconds a line for anime); you can add what's done so far.",
+    "Lines with a tick are matched well. Yellow ones need a look: tap a line to pick another match, add it as typed, or skip it. Tap the list name on the right to change it.",
+    "After adding, WatchVault offers to group seasons and movies of the same show into series." ] },
   add: { title: "Adding a title", items: [
     "Type a name. Results show as you type (this part needs signal). Typos and short names like LoGH or AoT still work; if nothing matches exactly you get the closest titles.",
     "Tap a result, then pick which list it goes in. Its poster downloads once and stays on your phone.",
@@ -1211,7 +1373,7 @@ function maybeTip(screen) {
   const s = Store.settings;
   if (s.tipsOff || (s.tipsSeen || {})[screen] || !s.welcomed || !TIPS[screen]) return;
   if (UI.stack.some(l => l.tip)) return;
-  if (!["detail", "add", "series", "taste"].includes(screen) && UI.stack.length) return;   // tab tips only on the bare tab
+  if (!["detail", "add", "series", "taste", "import"].includes(screen) && UI.stack.length) return;   // tab tips only on the bare tab
   const t = TIPS[screen];
   const w = pushLayer(`<div class="tip"><h3>${esc(t.title)}: what you can do here</h3><ul>${t.items.map(x => `<li>${x}</li>`).join("")}</ul>
     <button class="btn primary wide" data-a="ok">Got it</button><button class="btn wide" data-a="off">Don't show tips again</button></div>`, "sheet", async () => {
@@ -1302,6 +1464,8 @@ function openGuide() {
       <li>Search forgives small typos and common short names (LoGH, AoT, JJK, TCW, LOTR). With no exact match it shows the closest titles.</li>
       <li>Not in the search? Tap <b>Add by hand</b> and use your own poster photo if you like.</li>
     </ul>
+    <h4>Import a list</h4>
+    <ul><li>Under Me, <b>Import a list from my notes</b>: paste a list (one title per line; headings like Anime: or Watched and ticks are understood), tap <b>Find matches</b>, check the yellow lines, then <b>Add</b>. Related seasons are offered as series.</li></ul>
     <h4>3. Track episodes</h4>
     <ul>
       <li>Open a show or anime. Every episode is listed; tap one to tick or untick it. Show titles come from TMDB the first time you open a season with signal.</li>
